@@ -1,4 +1,18 @@
-load(":defs.bzl", "argv0", "check_mapped_root", "copy", "copy_projection", "copy_tset", "normal", "pair", "projected", "projection_validation")
+load(
+    ":defs.bzl",
+    "argv0",
+    "check_mapped_root",
+    "copy",
+    "copy_projection",
+    "copy_tset",
+    "normal",
+    "pair",
+    "projected",
+    "projection_directory",
+    "projection_replay",
+    "projection_validation",
+    "projection_warm_root",
+)
 
 copy(name = "example", first = "a.txt", second = "b.txt")
 
@@ -54,17 +68,31 @@ copy_projection(name = "projection_overlap_flat", first = "a.txt", overlap = "fl
     for overlap in ["diamond", "independent_roots", "explicit"]
 ]
 
+third_alias = read_config("test", "projection_third_alias", "inputs/alias-before")
+copy_projection(name = "projection_overlap_mutation", first = "a.txt", overlap = "diamond", second = "b.txt", shared = True, third_alias = third_alias)
+copy_projection(name = "projection_overlap_mutation_flat", first = "a.txt", overlap = "flat", second = "b.txt", shared = False, third_alias = third_alias)
+
+projection_directory(name = "projection_directory_shared", data = "descendant.txt", shared = True)
+projection_directory(name = "projection_directory_flat", data = "descendant.txt", shared = False)
+
+projection_warm_root(name = "projection_warm_root", first = "a.txt")
+projection_validation(name = "projection_warm_valid", case = "warm_valid", first = "a.txt", second = "b.txt", warm_root = ":projection_warm_root")
+projection_validation(name = "projection_warm_conflict", case = "warm_conflict", first = "a.txt", second = "b.txt", warm_root = ":projection_warm_root")
+
 [
     projection_validation(name = "projection_" + case, case = case, first = "a.txt", second = "b.txt")
     for case in [
         "absolute",
         "ancestor",
         "digest_only",
+        "directory_first",
+        "directory_last",
         "empty_path",
         "equal_bytes",
         "escaping_symlink",
         "explicit_duplicate",
         "explicit_duplicate_with_projection",
+        "internal_symlink",
         "malformed_artifact",
         "malformed_node",
         "malformed_path",
@@ -77,6 +105,9 @@ copy_projection(name = "projection_overlap_flat", first = "a.txt", overlap = "fl
         "projected_output",
         "two_paths",
         "unmapped_input",
+        "unmapped_input_with_escaping_symlink",
         "unmapped_output",
     ]
 ]
+
+projection_replay(name = "projection_replay", src = "a.txt")

@@ -18,7 +18,6 @@ use buck2_hash::BuckMutSet;
 use display_container::display_pair;
 use display_container::fmt_container;
 use display_container::iter_display_chain;
-use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::values::Freeze;
 use starlark::values::Heap;
@@ -87,16 +86,20 @@ impl<'v> TransitiveSetJsonProjection<'v> {
             .projection_name(self.projection)
     }
 
+    /// The exact node and projection index, independent of traversal order.
+    pub fn mapped_projection_key(&self) -> TransitiveSetProjectionKey {
+        self.transitive_set
+            .as_ref()
+            .get_projection_key(self.projection)
+    }
+
     pub(crate) fn to_projection_key_wrapper(
         &self,
     ) -> buck2_error::Result<TransitiveSetProjectionWrapper> {
         let set = self.transitive_set.as_ref();
 
         Ok(TransitiveSetProjectionWrapper::new(
-            TransitiveSetProjectionKey {
-                key: set.key().dupe(),
-                projection: self.projection,
-            },
+            self.mapped_projection_key(),
             set.projection_path_resolution_may_require_artifact_value
                 .get(self.projection)?,
             set.projection_is_eligible_for_dedupe.get(self.projection)?,

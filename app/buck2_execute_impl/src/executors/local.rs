@@ -345,7 +345,7 @@ impl LocalExecutor {
         network_access: Option<NetworkAccess>,
         held: Arc<dyn Any + Send + Sync>,
     ) -> Result<LocalAttempt, CommandExecutionResult> {
-        let mapped_inputs = request.paths().mapped_inputs();
+        let is_mapped = request.paths().is_mapped();
         let mapped = match executor_stage_async(
             buck2_data::LocalStage {
                 stage: Some(buck2_data::LocalPrepareOutputDirs {}.into()),
@@ -357,13 +357,11 @@ impl LocalExecutor {
                     &*self.blocking_executor,
                     cancellations,
                 );
-                if let Some(inputs) = mapped_inputs {
+                if is_mapped {
                     create.await?;
                     let attempt = self
                         .blocking_executor
-                        .execute_io_inline(|| {
-                            MappedAttempt::prepare(&self.artifact_fs, request, inputs)
-                        })
+                        .execute_io_inline(|| MappedAttempt::prepare(&self.artifact_fs, request))
                         .await?;
                     buck2_error::Ok(Some(attempt))
                 } else {
@@ -378,7 +376,7 @@ impl LocalExecutor {
         {
             Ok(mapped) => mapped,
             Err(e) => {
-                let e = if mapped_inputs.is_some() {
+                let e = if is_mapped {
                     e.context("Error preparing local execution paths")
                 } else {
                     e
@@ -634,7 +632,7 @@ impl LocalExecutor {
             return manager.error("no_args", LocalExecutionError::NoArgs);
         };
         let args = request.all_args_vec();
-        let mapped = request.paths().mapped_inputs().is_some();
+        let mapped = request.paths().is_mapped();
         if mapped && (request.worker().is_some() || !request.outputs_cleanup) {
             return manager.error(
                 "local_prepare",
@@ -1691,14 +1689,13 @@ pub async fn materialize_inputs(
     mut outputs: Vec<ProjectRelativePathBuf>,
     purpose: MaterializationPurpose,
 ) -> buck2_error::Result<MaterializedInputPaths> {
-    let mut artifacts = match request.paths().mapped_inputs() {
-        Some(inputs) => inputs
-            .iter()
-            .filter(|input| input.requires_materialization)
-            .map(|input| (input.source.clone(), input.value.dupe()))
-            .collect(),
-        None => Vec::new(),
-    };
+    let mut artifacts = Vec::new();
+    request.paths().visit_mapped_inputs(&mut |input| {
+        if input.requires_materialization {
+            artifacts.push((input.source.clone(), input.value.dupe()));
+        }
+        Ok(())
+    })?;
     let mut scratch = ScratchPath(None);
 
     for input in request.inputs().iter().chain(
@@ -1827,11 +1824,15 @@ async fn check_inputs(
     let res = blocking_executor
         .execute_io_inline(|| {
             let mut missing_materialized_inputs = false;
-            if let Some(inputs) = request.paths().mapped_inputs() {
-                for input in inputs.iter().filter(|input| input.requires_materialization) {
-                    missing_materialized_inputs |=
-                        tag_input_error_and_check_missing(&artifact_fs.fs().resolve(&input.source));
-                }
+            if request.paths().is_mapped() {
+                request.paths().visit_mapped_inputs(&mut |input| {
+                    if input.requires_materialization {
+                        missing_materialized_inputs |= tag_input_error_and_check_missing(
+                            &artifact_fs.fs().resolve(&input.source),
+                        );
+                    }
+                    Ok(())
+                })?;
                 return Ok(missing_materialized_inputs);
             }
             for input in request.inputs() {
@@ -1981,7 +1982,7 @@ impl LocalLaunchMode<'_> {
 }
 
 fn local_environment_rule(request: &CommandExecutionRequest) -> EnvironmentRule {
-    if request.paths().mapped_inputs().is_some() {
+    if request.paths().is_mapped() {
         EnvironmentRule::Cleared
     } else {
         request.local_environment_rule()
@@ -2158,6 +2159,8 @@ mod tests {
     use std::cell::Cell;
     use std::str;
 
+    use buck2_artifact::artifact::artifact_type::Artifact;
+    use buck2_artifact::artifact::source_artifact::SourceArtifact;
     use buck2_common::liveliness_observer::LivelinessGuard;
     use buck2_common::liveliness_observer::NoopLivelinessObserver;
     use buck2_core::cells::CellResolver;
@@ -2166,8 +2169,12 @@ mod tests {
     use buck2_core::fs::buck_out_path::BuckOutPathResolver;
     use buck2_core::fs::project::ProjectRoot;
     use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_core::package::source_path::SourcePath;
     use buck2_error::internal_error;
+    use buck2_execute::directory::INTERNER;
     use buck2_execute::execute::blocking::testing::DummyBlockingExecutor;
+    use buck2_execute::execute::request::CommandExecutionPaths;
+    use buck2_execute::execute::request::MappedInputTreeBuilder;
     use buck2_hash::BuckMutMap;
     use host_sharing::HostSharingStrategy;
     use tokio::sync::Semaphore;
@@ -2184,6 +2191,44 @@ mod tests {
             BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new("buck_out/v2".into())),
             project_fs,
         )
+    }
+
+    #[test]
+    fn test_shared_mapped_local_attempt_stages_input_in_mapped_cwd() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = artifact_fs(temp.path().dupe());
+        temp.write_file("cell_path/pkg/original", "declared input");
+        let artifact = Artifact::from(SourceArtifact::new(SourcePath::testing_new(
+            "cell//pkg",
+            "original",
+        )));
+        let digest = DigestConfig::testing_default();
+        let value = ArtifactValue::file(FileMetadata::empty(digest.cas_digest_config()));
+        let mapped_path = ProjectRelativePath::new("a/b/input").unwrap();
+        let mut tree = MappedInputTreeBuilder::new();
+        tree.insert(&fs, &artifact, mapped_path, &value)?;
+        let paths = CommandExecutionPaths::new_shared_mapped(
+            Arc::new(tree.finish(digest, &INTERNER)?),
+            &fs,
+            Vec::new(),
+            ProjectRelativePath::new("work").unwrap().to_buf(),
+            digest,
+            None,
+        )?;
+        let request =
+            CommandExecutionRequest::new(Vec::new(), Vec::new(), paths, Default::default());
+        assert_eq!(local_environment_rule(&request), EnvironmentRule::Cleared);
+        let attempt = MappedAttempt::prepare(&fs, &request)?;
+        assert!(attempt.working_directory().as_str().ends_with("/work"));
+        assert_eq!(
+            fs_util::read_to_string(
+                fs.fs()
+                    .resolve(attempt.working_directory().join(mapped_path))
+            )
+            .categorize_internal()?,
+            "declared input",
+        );
+        Ok(())
     }
 
     fn test_executor() -> buck2_error::Result<(LocalExecutor, AbsNormPathBuf, ProjectRootTemp)> {

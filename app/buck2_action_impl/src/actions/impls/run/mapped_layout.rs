@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+use std::sync::Arc;
+
 use allocative::Allocative;
 use buck2_artifact::artifact::artifact_dyn::ArtifactDyn;
 use buck2_artifact::artifact::artifact_path::BuildArtifactPathRef;
@@ -29,6 +31,7 @@ use buck2_build_api::interpreter::rule_defs::cmd_args::Requires;
 use buck2_build_api::interpreter::rule_defs::cmd_args::SimpleCommandLineArtifactVisitor;
 use buck2_build_api::interpreter::rule_defs::transitive_set::TransitiveSetJsonProjection;
 use buck2_core::content_hash::ContentBasedPathHash;
+use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::buck_out_path::BuildArtifactPath;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
@@ -36,6 +39,8 @@ use buck2_error::BuckErrorOptionContext;
 use buck2_execute::execute::request::CommandExecutionOutput;
 use buck2_execute::execute::request::CommandExecutionPaths;
 use buck2_execute::execute::request::MappedCommandInput;
+use buck2_execute::execute::request::MappedInputTree;
+use buck2_execute::execute::request::MappedInputTreeBuilder;
 use buck2_execute::execute::request::validate_mapped_paths;
 use buck2_hash::BuckFixedInsertionMap;
 use buck2_hash::BuckMutInsertionMap;
@@ -204,6 +209,85 @@ impl MappedRunLayout {
         })
     }
 
+    pub(crate) fn shared_inputs<'v>(
+        &self,
+        ctx: &dyn ActionExecutionCtx,
+        roots: &[ValueTyped<'v, TransitiveSetJsonProjection<'v>>],
+        declarations: &ProjectedRunInputs,
+    ) -> Option<Arc<MappedInputTree>> {
+        let staged = ctx.staged_mapped_inputs();
+        if staged.len() != roots.len() {
+            return None;
+        }
+        let fs = ctx.fs();
+        let mut builder = MappedInputTreeBuilder::new();
+        for root in staged {
+            builder.merge(root.as_deref()?).ok()?;
+        }
+
+        let mut projected_direct_inputs = Vec::new();
+        for (group, values) in ctx.staged_inputs() {
+            match group {
+                ArtifactGroup::TransitiveSetProjection(projection)
+                    if roots
+                        .iter()
+                        .any(|root| root.as_ref().mapped_projection_key() == projection.key) =>
+                {
+                    // Staging proved every value in this exact projection has a binding.
+                }
+                ArtifactGroup::Artifact(artifact) => {
+                    let mut values = values.iter();
+                    let (staged_artifact, value) = values.next()?;
+                    if artifact != staged_artifact || values.next().is_some() {
+                        return None;
+                    }
+                    if let Some(path) = self.inputs.get(artifact) {
+                        builder.insert(fs, artifact, path, value).ok()?;
+                    } else {
+                        projected_direct_inputs.push((artifact, value));
+                    }
+                }
+                // Opaque groups can expose content beyond the proven root set.
+                _ => return None,
+            }
+        }
+        let tree = builder
+            .finish(
+                ctx.digest_config(),
+                &ctx.run_action_knobs().action_paths_interner,
+            )
+            .ok()?;
+        for (artifact, value) in projected_direct_inputs {
+            if tree.binding(artifact, fs).ok()??.value() != value {
+                return None;
+            }
+        }
+        for (artifact, path) in &self.inputs {
+            if tree.binding(artifact, fs).ok()??.path() != path {
+                return None;
+            }
+        }
+        for group in &declarations.path_only {
+            if ctx.has_staged_input(group) {
+                continue;
+            }
+            let artifact = bound_artifact(group)?;
+            if tree.binding(artifact, fs).ok()?.is_none() && self.output(artifact).is_none() {
+                return None;
+            }
+        }
+        Some(Arc::new(tree))
+    }
+
+    fn output(&self, artifact: &Artifact) -> Option<&ProjectRelativePath> {
+        match artifact.as_parts() {
+            (BaseArtifactKind::Build(build), projected) if projected.is_empty() => {
+                self.outputs.get(build.get_path()).map(|path| &**path)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn resolve<'a, 'v>(
         &'a self,
         roots: Option<&[ValueTyped<'v, TransitiveSetJsonProjection<'v>>]>,
@@ -357,14 +441,7 @@ impl ResolvedMappedRunLayout<'_, '_> {
     }
 
     fn output(&self, artifact: &Artifact) -> Option<&ProjectRelativePath> {
-        match artifact.as_parts() {
-            (BaseArtifactKind::Build(build), projected) if projected.is_empty() => self
-                .explicit
-                .outputs
-                .get(build.get_path())
-                .map(|path| &**path),
-            _ => None,
-        }
+        self.explicit.output(artifact)
     }
 
     fn validate_path_only(
@@ -538,6 +615,43 @@ impl MappedArtifactPathResolver for ResolvedMappedRunLayout<'_, '_> {
             self.output(artifact)
         } else {
             self.input(artifact).map(|(_, path)| path)
+        };
+        path.ok_or_else(|| MappedRunError::MissingArtifact(artifact.to_string()).into())
+    }
+}
+
+pub(crate) struct SharedMappedRunLayout<'a> {
+    pub(crate) explicit: &'a MappedRunLayout,
+    pub(crate) tree: &'a MappedInputTree,
+    pub(crate) fs: &'a ArtifactFs,
+}
+
+impl ArtifactPathMapper for SharedMappedRunLayout<'_> {
+    fn get(&self, _artifact: &Artifact) -> Option<&ContentBasedPathHash> {
+        None
+    }
+
+    fn mapped_resolver(&self) -> Option<&dyn MappedArtifactPathResolver> {
+        Some(self)
+    }
+}
+
+impl MappedArtifactPathResolver for SharedMappedRunLayout<'_> {
+    fn working_directory(&self) -> &ProjectRelativePath {
+        &self.explicit.working_directory
+    }
+
+    fn resolve(
+        &self,
+        artifact: &Artifact,
+        is_output: bool,
+    ) -> buck2_error::Result<&ProjectRelativePath> {
+        let path = if is_output {
+            self.explicit.output(artifact)
+        } else {
+            self.tree
+                .binding(artifact, self.fs)?
+                .map(|binding| binding.path())
         };
         path.ok_or_else(|| MappedRunError::MissingArtifact(artifact.to_string()).into())
     }

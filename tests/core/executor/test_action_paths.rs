@@ -323,8 +323,84 @@ async fn test_projected_paths_match_flat_paths(buck: &Buck) -> anyhow::Result<()
     Ok(())
 }
 
+async fn assert_projection_output(
+    buck: &Buck,
+    target: &str,
+    extra_args: &[&str],
+    expected: &[u8],
+) -> anyhow::Result<()> {
+    let mut args = vec![target, "--local-only", "--no-remote-cache"];
+    args.extend_from_slice(extra_args);
+    let build = buck.build(&args).await?;
+    let output = build.build_report()?.output_for_target(target)?;
+    assert_eq!(std::fs::read(output)?, expected, "{target} {extra_args:?}");
+    Ok(())
+}
+
+async fn projection_daemon_pid(buck: &Buck) -> anyhow::Result<u64> {
+    let status: Value = serde_json::from_str(&buck.status(&[]).await?.stdout)?;
+    status["process_info"]["pid"]
+        .as_u64()
+        .context("Missing daemon PID in status")
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_projected_replay_preserves_incremental_actions(buck: &Buck) -> anyhow::Result<()> {
+    let category = &[
+        "Event",
+        "data",
+        "SpanEnd",
+        "data",
+        "ActionExecution",
+        "name",
+        "category",
+    ];
+    let target = "//:projection_replay";
+    assert_projection_output(buck, target, &[], b"first\nassociated\n").await?;
+    let first = filter_events(buck, category).await?;
+    assert_eq!(
+        first
+            .iter()
+            .filter(|event| event.as_str() == Some("projection_replay"))
+            .count(),
+        1
+    );
+    let pid = projection_daemon_pid(buck).await?;
+
+    assert_projection_output(buck, target, &[], b"first\nassociated\n").await?;
+    let second = filter_events(buck, category).await?;
+    assert!(
+        !second
+            .iter()
+            .any(|event| event.as_str() == Some("projection_replay")),
+        "No-change build reran a replay-supported action: {second:?}"
+    );
+    assert_eq!(projection_daemon_pid(buck).await?, pid);
+    Ok(())
+}
+
+async fn fresh_flat_projection_digest(
+    buck: &Buck,
+    target: &str,
+    args: &[&str],
+    expected: &[u8],
+) -> anyhow::Result<String> {
+    let mut reference = buck.clone();
+    reference.set_isolation_prefix("flat-projection-reference");
+    reference.set_daemon_routing(false)?;
+    let result = async {
+        assert_projection_output(&reference, target, args, expected).await?;
+        local_action_digest(&reference).await
+    }
+    .await;
+    reference.kill().await?;
+    result
+}
+
 #[buck_test(skip_for_os = ["windows"])]
 async fn test_projected_paths_coalesce_equal_bindings(buck: &Buck) -> anyhow::Result<()> {
+    // The command reads the third binding, which is present only in the right
+    // branch of the diamond, and the digest checks the entire action.
     let flat = copy_projection_digest(buck, "//:projection_overlap_flat").await?;
     for target in [
         "//:projection_diamond",
@@ -337,13 +413,81 @@ async fn test_projected_paths_coalesce_equal_bindings(buck: &Buck) -> anyhow::Re
             "{target}"
         );
     }
+
+    // Change just the alias, then just staged bytes, without changing the
+    // projected target or its projection index. The command is unchanged and
+    // reads the alias from the staged directory, not from its arguments.
+    let target = "//:projection_overlap_mutation";
+    let flat = "//:projection_overlap_mutation_flat";
+    let before = b"inputs/alias-before\nfirst\nsecond\nthird\n";
+    assert_projection_output(buck, target, &[], before).await?;
+    let original = local_action_digest(buck).await?;
+    let pid = projection_daemon_pid(buck).await?;
+    assert_eq!(
+        original,
+        fresh_flat_projection_digest(buck, flat, &[], before).await?
+    );
+    assert_projection_output(buck, target, &[], before).await?;
+    assert_eq!(projection_daemon_pid(buck).await?, pid);
+
+    let alias_args = ["-c", "test.projection_third_alias=inputs/alias-after"];
+    let after_alias = b"inputs/alias-after\nfirst\nsecond\nthird\n";
+    assert_projection_output(buck, target, &alias_args, after_alias).await?;
+    let aliased = local_action_digest(buck).await?;
+    assert_ne!(aliased, original, "the alias must change the Action digest");
+    assert_eq!(
+        aliased,
+        fresh_flat_projection_digest(buck, flat, &alias_args, after_alias).await?
+    );
+    assert_eq!(projection_daemon_pid(buck).await?, pid);
+
+    std::fs::write(buck.cwd().join("a.txt"), b"changed\n")?;
+    let after_bytes = b"inputs/alias-after\nchanged\nsecond\nthird\n";
+    assert_projection_output(buck, target, &alias_args, after_bytes).await?;
+    let changed = local_action_digest(buck).await?;
+    assert_ne!(
+        changed, aliased,
+        "staged bytes must change the Action digest"
+    );
+    assert_eq!(
+        changed,
+        fresh_flat_projection_digest(buck, flat, &alias_args, after_bytes).await?
+    );
+    assert_eq!(projection_daemon_pid(buck).await?, pid);
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_projected_directory_matches_flat_path(buck: &Buck) -> anyhow::Result<()> {
+    let bytes = b"mapped directory descendant\n";
+    assert_projection_output(buck, "//:projection_directory_shared", &[], bytes).await?;
+    assert_eq!(
+        local_action_digest(buck).await?,
+        fresh_flat_projection_digest(buck, "//:projection_directory_flat", &[], bytes).await?
+    );
     Ok(())
 }
 
 #[buck_test(skip_for_os = ["windows"])]
 async fn test_projected_paths_reject_invalid_bindings(buck: &Buck) -> anyhow::Result<()> {
+    // Warm the valid action first. The second target has the same command and
+    // aliases, but a second artifact identity with the same bytes at inputs/first.
+    let warm = "//:projection_warm_valid";
+    let build = buck.build(&[warm, "--local-only"]).await?;
+    let output = build.build_report()?.output_for_target(warm)?;
+    assert_eq!(std::fs::read(output)?, b"first\n");
+    let pid = projection_daemon_pid(buck).await?;
+    buck.build(&["//:projection_warm_conflict", "--local-only"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("Duplicate or empty action path `inputs/first`");
+    assert_eq!(projection_daemon_pid(buck).await?, pid);
+
+    assert_projection_output(buck, "//:projection_internal_symlink", &[], b"first\n").await?;
+
     let malformed =
         r"Expected artifact_path_projections node to contain \(bound input artifact, path\) pairs";
+    let missing_mapping = r"Missing `artifact_paths` entry for artifact [^\r\n]*b\.txt";
     for (case, reason) in [
         ("malformed_node", malformed),
         ("malformed_row", malformed),
@@ -369,6 +513,14 @@ async fn test_projected_paths_reject_invalid_bindings(buck: &Buck) -> anyhow::Re
             "Conflicting action paths `inputs/first` and `inputs/first/child`",
         ),
         (
+            "directory_first",
+            "Conflicting action paths `inputs/tree` and `inputs/tree/new-child`",
+        ),
+        (
+            "directory_last",
+            "Conflicting action paths `inputs/tree` and `inputs/tree/new-child`",
+        ),
+        (
             "output_collision",
             "Duplicate or empty action path `inputs/first`",
         ),
@@ -377,10 +529,7 @@ async fn test_projected_paths_reject_invalid_bindings(buck: &Buck) -> anyhow::Re
             "Symlink `link` escapes its mapped artifact `inputs/tree`",
         ),
         ("digest_only", "cannot be used with `salt_hidden`"),
-        (
-            "unmapped_input",
-            r"Missing `artifact_paths` entry for artifact .*b\.txt",
-        ),
+        ("unmapped_input", missing_mapping),
         ("explicit_duplicate", "Duplicate `artifact_paths` entry"),
         (
             "explicit_duplicate_with_projection",
@@ -392,6 +541,22 @@ async fn test_projected_paths_reject_invalid_bindings(buck: &Buck) -> anyhow::Re
             .expect_failure()
             .assert_stderr_matches(reason);
     }
+    // Each fault fails on its own above. With both present, staging must
+    // preserve the replay diagnostic rather than report the symlink first.
+    let two_faults = buck
+        .build(&[
+            "//:projection_unmapped_input_with_escaping_symlink",
+            "--local-only",
+        ])
+        .await
+        .expect_failure();
+    two_faults.assert_stderr_matches(missing_mapping);
+    assert!(
+        !two_faults.stderr.contains("escapes its mapped artifact"),
+        "{}",
+        two_faults.stderr
+    );
+
     buck.aquery(&["//:projection_output_collision", "-a", "^cmd$"])
         .await
         .expect_failure()

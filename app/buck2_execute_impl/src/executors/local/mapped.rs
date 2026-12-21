@@ -35,7 +35,6 @@ use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::directory::ActionDirectoryMember;
 use buck2_execute::directory::ActionDirectoryRef;
 use buck2_execute::execute::request::CommandExecutionRequest;
-use buck2_execute::execute::request::MappedCommandInput;
 use buck2_fs::IoResultExt;
 use buck2_fs::fs_util;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
@@ -52,7 +51,6 @@ impl MappedAttempt {
     pub(super) fn prepare(
         artifact_fs: &ArtifactFs,
         request: &CommandExecutionRequest,
-        inputs: &[MappedCommandInput],
     ) -> buck2_error::Result<Self> {
         let paths = request.paths();
         let fs = artifact_fs.fs();
@@ -66,16 +64,18 @@ impl MappedAttempt {
         let cwd = root.path().join(request.working_directory());
         fs_util::create_dir_all(&cwd)?;
         let mut directories = BuckMutSet::default();
-        for path in paths
-            .output_paths()
-            .map(|(path, _)| path)
-            .chain(inputs.iter().map(|input| &*input.path))
-        {
+        for (path, _) in paths.output_paths() {
             if let Some(parent) = path.parent() {
                 create_parent(&cwd, parent, &mut directories)?;
             }
         }
-        for input in inputs {
+        paths.visit_mapped_input_paths(&mut |path| {
+            if let Some(parent) = path.parent() {
+                create_parent(&cwd, parent, &mut directories)?;
+            }
+            Ok(())
+        })?;
+        paths.visit_mapped_inputs(&mut |input| {
             let mut source = fs.resolve(&input.source);
             let mut dest = cwd.join(&input.path);
             stage_entry(
@@ -84,10 +84,8 @@ impl MappedAttempt {
                 &mut dest,
                 input.requires_materialization,
             )
-            .with_buck_error_context(|| {
-                format!("Staging `{}` at `{}`", input.source, input.path)
-            })?;
-        }
+            .with_buck_error_context(|| format!("Staging `{}` at `{}`", input.source, input.path))
+        })?;
         check_output_slots(&cwd, paths.output_paths().map(|(path, _)| path))?;
         Ok(Self {
             root,

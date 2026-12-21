@@ -56,6 +56,7 @@ use buck2_execute::execute::prepared::PreparedAction;
 use buck2_execute::execute::prepared::PreparedCommand;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
+use buck2_execute::execute::request::MappedInputTree;
 use buck2_execute::execute::result::CommandExecutionReport;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::execute::result::CommandExecutionStatus;
@@ -588,6 +589,7 @@ struct BuckActionExecutionContext<'a, 'd> {
     executor: &'a BuckActionExecutor<'d>,
     action: &'a RegisteredAction,
     inputs: BuckMutInsertionMap<ArtifactGroup, ArtifactGroupValues>,
+    mapped_inputs: Vec<Option<Arc<MappedInputTree>>>,
     command_reports: &'a mut Vec<CommandExecutionReport>,
     cancellations: &'a CancellationContext,
 }
@@ -629,6 +631,10 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
 
     fn staged_inputs(&self) -> Iter<'_, ArtifactGroup, ArtifactGroupValues> {
         self.inputs.iter()
+    }
+
+    fn staged_mapped_inputs(&self) -> &[Option<Arc<MappedInputTree>>] {
+        &self.mapped_inputs
     }
 
     fn has_staged_input(&self, input: &ArtifactGroup) -> bool {
@@ -937,6 +943,7 @@ impl<'d> BuckActionExecutor<'d> {
         &self,
         waiting_data: WaitingData,
         inputs: BuckMutInsertionMap<ArtifactGroup, ArtifactGroupValues>,
+        mapped_inputs: Vec<Option<Arc<MappedInputTree>>>,
         action: &RegisteredAction,
         cancellations: &CancellationContext,
     ) -> (
@@ -952,6 +959,7 @@ impl<'d> BuckActionExecutor<'d> {
                 executor: self,
                 action,
                 inputs,
+                mapped_inputs,
                 command_reports: &mut command_reports,
                 cancellations,
             };

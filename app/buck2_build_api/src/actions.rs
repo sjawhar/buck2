@@ -59,6 +59,7 @@ use buck2_execute::execute::manager::CommandExecutionManager;
 use buck2_execute::execute::prepared::PreparedAction;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
+use buck2_execute::execute::request::MappedInputTree;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::execute::write_action_cache::WriteActionCache;
 use buck2_execute::incremental_state::IncrementalStore;
@@ -95,6 +96,7 @@ use crate::actions::execute::action_executor::ActionOutputs;
 use crate::actions::impls::run_action_knobs::RunActionKnobs;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::ArtifactGroupValues;
+use crate::artifact_groups::TransitiveSetProjectionKey;
 use crate::interpreter::rule_defs::cmd_args::ArtifactPathMapper;
 
 pub mod artifact;
@@ -135,6 +137,11 @@ pub trait Action: PagableTagged + Allocative + Debug + Send + Sync + 'static {
     /// All the input 'Artifact's, both sources and built artifacts, that are required for
     /// executing this artifact. While nothing enforces it, this should be a pure function.
     fn inputs(&self) -> buck2_error::Result<Cow<'_, [ArtifactGroup]>>;
+
+    /// The declared JSON input projections to stage as mapped trees, in request order.
+    fn mapped_input_projections(&self) -> buck2_error::Result<Vec<TransitiveSetProjectionKey>> {
+        Ok(Vec::new())
+    }
 
     /// All the outputs this 'Artifact' will generate. Just like inputs, this should be a pure
     /// function. Note that outputs in action result might be ordered differently.
@@ -320,6 +327,11 @@ pub trait ActionExecutionCtx: Send + Sync {
 
     /// Borrow the staged inputs in declaration order.
     fn staged_inputs(&self) -> Iter<'_, ArtifactGroup, ArtifactGroupValues>;
+
+    /// One tree per requested projection, in request order. `None` requires ordinary replay.
+    fn staged_mapped_inputs(&self) -> &[Option<Arc<MappedInputTree>>] {
+        &[]
+    }
 
     fn has_staged_input(&self, input: &ArtifactGroup) -> bool;
 

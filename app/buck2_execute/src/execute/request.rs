@@ -55,11 +55,16 @@ use crate::execute::environment_inheritance::EnvironmentInheritance;
 use crate::execute::inputs_directory::inputs_directory;
 
 mod mapped;
+mod mapped_inputs;
 
 pub use mapped::MappedCommandInput;
 use mapped::MappedCommandLayout;
 pub use mapped::validate_mapped_entry;
 pub use mapped::validate_mapped_paths;
+pub use mapped_inputs::MappedDirectoryInterner;
+pub use mapped_inputs::MappedInputBinding;
+pub use mapped_inputs::MappedInputTree;
+pub use mapped_inputs::MappedInputTreeBuilder;
 
 /// What protobuf messages can be stored in the action metadata blobs.
 pub trait ActionMetadataBlobMessage: Message {}
@@ -311,7 +316,7 @@ impl CommandExecutionPaths {
         digest_config: DigestConfig,
         interner: Option<&DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>>,
     ) -> buck2_error::Result<Self> {
-        if self.mapped_layout.is_some() {
+        if self.is_mapped() {
             return Err(internal_error!(
                 "Mapped actions cannot reuse earlier outputs as inputs"
             ));
@@ -569,7 +574,7 @@ impl CommandExecutionRequest {
 
     pub fn with_working_directory(mut self, working_directory: ProjectRelativePathBuf) -> Self {
         assert!(
-            self.paths.mapped_layout.is_none(),
+            !self.paths.is_mapped(),
             "The working directory is fixed by the action layout"
         );
         self.working_directory = working_directory;

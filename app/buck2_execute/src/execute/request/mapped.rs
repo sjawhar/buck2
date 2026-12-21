@@ -8,13 +8,16 @@
  * above-listed licenses.
  */
 
-use buck2_common::file_ops::metadata::TrackedFileDigest;
+use std::sync::Arc;
+
+use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
-use buck2_directory::directory::dashmap_directory_interner::DashMapDirectoryInterner;
+use buck2_directory::directory::directory::Directory;
 use buck2_directory::directory::directory_iterator::DirectoryIterator;
 use buck2_directory::directory::directory_iterator::DirectoryIteratorPathStack;
 use buck2_directory::directory::entry::DirectoryEntry;
+use buck2_directory::directory::find::find;
 use buck2_error::buck2_error;
 use buck2_error::internal_error;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -25,6 +28,8 @@ use dupe::Dupe;
 use super::CommandExecutionOutput;
 use super::CommandExecutionPaths;
 use super::CommandOutputPath;
+use super::MappedDirectoryInterner;
+use super::MappedInputTree;
 use super::OutputCreationBehavior;
 use super::ResolvedCommandExecutionOutput;
 use crate::artifact_value::ArtifactValue;
@@ -44,18 +49,26 @@ pub struct MappedCommandInput {
 }
 
 pub(super) struct MappedCommandLayout {
-    inputs: Vec<MappedCommandInput>,
+    inputs: MappedInputs,
     working_directory: ProjectRelativePathBuf,
+}
+
+enum MappedInputs {
+    Flat(Vec<MappedCommandInput>),
+    Shared {
+        tree: Arc<MappedInputTree>,
+        fs: ArtifactFs,
+    },
 }
 
 impl CommandExecutionPaths {
     /// Builds an input tree at action paths while retaining the original paths for disk I/O.
     pub fn new_mapped(
         mut inputs: Vec<MappedCommandInput>,
-        mut outputs: Vec<(CommandExecutionOutput, ProjectRelativePathBuf)>,
+        outputs: Vec<(CommandExecutionOutput, ProjectRelativePathBuf)>,
         working_directory: ProjectRelativePathBuf,
         digest_config: DigestConfig,
-        interner: Option<&DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>>,
+        interner: Option<&MappedDirectoryInterner>,
     ) -> buck2_error::Result<Self> {
         validate_mapped_paths(
             inputs
@@ -73,7 +86,58 @@ impl CommandExecutionPaths {
             )?;
         }
         inputs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Self::finish_mapped(
+            MappedInputs::Flat(inputs),
+            outputs,
+            working_directory,
+            builder,
+            digest_config,
+            interner,
+        )
+    }
 
+    /// Constructs the request from validated bindings without walking them or resolving sources.
+    pub fn new_shared_mapped(
+        tree: Arc<MappedInputTree>,
+        fs: &ArtifactFs,
+        outputs: Vec<(CommandExecutionOutput, ProjectRelativePathBuf)>,
+        working_directory: ProjectRelativePathBuf,
+        digest_config: DigestConfig,
+        interner: Option<&MappedDirectoryInterner>,
+    ) -> buck2_error::Result<Self> {
+        validate_mapped_paths(outputs.iter().map(|(_, path)| &**path))?;
+        for (_, path) in &outputs {
+            if tree.overlaps_path(path) {
+                return Err(buck2_error!(
+                    buck2_error::ErrorTag::Input,
+                    "Conflicting action paths: output `{path}` overlaps a mapped input"
+                ));
+            }
+        }
+
+        let builder = tree.directory().dupe().into_builder();
+        Self::finish_mapped(
+            MappedInputs::Shared {
+                tree,
+                fs: fs.dupe(),
+            },
+            outputs,
+            working_directory,
+            builder,
+            digest_config,
+            interner,
+        )
+    }
+
+    fn finish_mapped(
+        inputs: MappedInputs,
+        mut outputs: Vec<(CommandExecutionOutput, ProjectRelativePathBuf)>,
+        working_directory: ProjectRelativePathBuf,
+        mut builder: ActionDirectoryBuilder,
+        digest_config: DigestConfig,
+        interner: Option<&MappedDirectoryInterner>,
+    ) -> buck2_error::Result<Self> {
+        let shared = matches!(&inputs, MappedInputs::Shared { .. });
         outputs.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
         let outputs = outputs
             .into_iter()
@@ -88,7 +152,17 @@ impl CommandExecutionPaths {
                     output_type: *output_type,
                     create: OutputCreationBehavior::Parent,
                 };
-                if let Some(parent) = resolved.path_to_create() {
+                // Do not make a shared directory mutable just to create a parent it has.
+                if let Some(parent) = resolved.path_to_create()
+                    && (!shared
+                        || !matches!(
+                            find(
+                                Directory::as_ref(&builder),
+                                parent.as_forward_relative_path(),
+                            )?,
+                            Some(DirectoryEntry::Dir(_))
+                        ))
+                {
                     builder.mkdir(parent)?;
                 }
                 Ok(CommandOutputPath { output, resolved })
@@ -121,18 +195,44 @@ impl CommandExecutionPaths {
         ))
     }
 
-    pub fn contains_mapped_output(&self, path: &ForwardRelativePath) -> bool {
+    pub fn is_mapped(&self) -> bool {
         self.mapped_layout.is_some()
+    }
+
+    pub fn contains_mapped_output(&self, path: &ForwardRelativePath) -> bool {
+        self.is_mapped()
             && self
                 .outputs
                 .binary_search_by(|output| output.resolved.path.as_str().cmp(path.as_str()))
                 .is_ok()
     }
 
-    pub fn mapped_inputs(&self) -> Option<&[MappedCommandInput]> {
-        self.mapped_layout
-            .as_ref()
-            .map(|layout| layout.inputs.as_slice())
+    /// Visits mapped bindings for local materialization and staging, in deterministic order.
+    pub fn visit_mapped_inputs(
+        &self,
+        visitor: &mut dyn FnMut(&MappedCommandInput) -> buck2_error::Result<()>,
+    ) -> buck2_error::Result<()> {
+        match self.mapped_layout.as_deref().map(|layout| &layout.inputs) {
+            Some(MappedInputs::Flat(inputs)) => inputs.iter().try_for_each(visitor),
+            Some(MappedInputs::Shared { tree, fs }) => {
+                tree.visit_inputs(fs, &mut |input| visitor(&input))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Visits destinations only, without resolving any input source.
+    pub fn visit_mapped_input_paths<'a>(
+        &'a self,
+        visitor: &mut dyn FnMut(&'a ProjectRelativePath) -> buck2_error::Result<()>,
+    ) -> buck2_error::Result<()> {
+        match self.mapped_layout.as_deref().map(|layout| &layout.inputs) {
+            Some(MappedInputs::Flat(inputs)) => {
+                inputs.iter().try_for_each(|input| visitor(&input.path))
+            }
+            Some(MappedInputs::Shared { tree, .. }) => tree.visit_paths(visitor),
+            None => Ok(()),
+        }
     }
 
     pub fn mapped_working_directory(&self) -> Option<&ProjectRelativePath> {
@@ -151,14 +251,20 @@ impl CommandExecutionPaths {
         };
         let path = <&ProjectRelativePath>::from(&*path).strip_prefix(&layout.working_directory)?;
         let path = <&ProjectRelativePath>::from(path);
-        for candidate in std::iter::successors(Some(path), |&path| path.parent()) {
-            if let Ok(index) = layout
-                .inputs
-                .binary_search_by(|input| input.path.as_str().cmp(candidate.as_str()))
-            {
-                return Ok(layout.inputs[index]
-                    .source
-                    .join(path.strip_prefix(candidate)?));
+        match &layout.inputs {
+            MappedInputs::Flat(inputs) => {
+                for candidate in std::iter::successors(Some(path), |&path| path.parent()) {
+                    if let Ok(index) =
+                        inputs.binary_search_by(|input| input.path.as_str().cmp(candidate.as_str()))
+                    {
+                        return Ok(inputs[index].source.join(path.strip_prefix(candidate)?));
+                    }
+                }
+            }
+            MappedInputs::Shared { tree, fs } => {
+                if let Some(source) = tree.find_source(fs, path)? {
+                    return Ok(source);
+                }
             }
         }
         Err(internal_error!(
@@ -255,21 +361,31 @@ pub fn validate_mapped_entry(
 mod tests {
     use std::sync::Arc;
 
+    use buck2_artifact::artifact::artifact_type::Artifact;
     use buck2_artifact::artifact::output_type::OutputType;
+    use buck2_artifact::artifact::source_artifact::SourceArtifact;
     use buck2_common::external_symlink::ExternalSymlink;
     use buck2_common::file_ops::metadata::FileMetadata;
     use buck2_common::file_ops::metadata::Symlink;
+    use buck2_core::cells::CellResolver;
+    use buck2_core::cells::cell_root_path::CellRootPathBuf;
+    use buck2_core::cells::name::CellName;
     use buck2_core::deferred::key::DeferredHolderKey;
     use buck2_core::fs::buck_out_path::BuckOutPathKind;
+    use buck2_core::fs::buck_out_path::BuckOutPathResolver;
     use buck2_core::fs::buck_out_path::BuildArtifactPath;
+    use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_core::package::source_path::SourcePath;
     use buck2_directory::directory::directory::Directory;
     use buck2_directory::directory::find::find;
+    use buck2_directory::directory::fingerprinted_directory::FingerprintedDirectory;
 
     use super::*;
     use crate::directory::INTERNER;
     use crate::directory::insert_file;
     use crate::directory::insert_symlink;
     use crate::execute::request::CommandExecutionOutputRef;
+    use crate::execute::request::MappedInputTreeBuilder;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
         ProjectRelativePath::new(s).unwrap().to_buf()
@@ -506,5 +622,157 @@ mod tests {
             ],
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_shared_mapped_preserves_input_root_and_output_paths() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = test_artifact_fs(&temp);
+        let digest = DigestConfig::testing_default();
+        let input = directory_input("layout/input", "cell_path/pkg/tree", digest)?;
+        let tree = shared_directory_input(&fs, &input, digest)?;
+        let outputs = || {
+            vec![
+                (
+                    artifact_output("file-output", OutputType::File),
+                    path("new/file"),
+                ),
+                (
+                    artifact_output("dir-output", OutputType::Directory),
+                    path("layout/out"),
+                ),
+            ]
+        };
+        let flat =
+            CommandExecutionPaths::new_mapped(vec![input], outputs(), path("w"), digest, None)?;
+        let shared = CommandExecutionPaths::new_shared_mapped(
+            tree,
+            &fs,
+            outputs(),
+            path("w"),
+            digest,
+            Some(&INTERNER),
+        )?;
+        assert!(flat.is_mapped());
+        assert!(shared.is_mapped());
+        assert_eq!(
+            shared.mapped_working_directory(),
+            flat.mapped_working_directory(),
+        );
+        assert_eq!(
+            shared.output_paths().collect::<Vec<_>>(),
+            flat.output_paths().collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            shared.input_directory().fingerprint(),
+            flat.input_directory().fingerprint(),
+        );
+        assert_eq!(
+            shared.input_directory().exhaustiveness_hash(),
+            flat.input_directory().exhaustiveness_hash(),
+        );
+        let output = ForwardRelativePath::new("layout/out").unwrap();
+        assert!(shared.contains_mapped_output(output));
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_mapped_rejects_output_path_conflicts() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = test_artifact_fs(&temp);
+        let digest = DigestConfig::testing_default();
+        let input = directory_input("layout/input", "cell_path/pkg/tree", digest)?;
+        let tree = shared_directory_input(&fs, &input, digest)?;
+        for conflicts in [
+            &[""][..],
+            &["layout"],
+            &["layout/input"],
+            &["layout/input/undeclared"],
+            &["a", "a"],
+            &["a", "a-b", "a/b"],
+        ] {
+            let outputs = conflicts
+                .iter()
+                .enumerate()
+                .map(|(i, output)| {
+                    (
+                        artifact_output(&format!("out-{i}"), OutputType::File),
+                        path(output),
+                    )
+                })
+                .collect();
+            let Err(error) = CommandExecutionPaths::new_shared_mapped(
+                tree.dupe(),
+                &fs,
+                outputs,
+                path(""),
+                digest,
+                None,
+            ) else {
+                panic!("Accepted conflicting outputs {conflicts:?}");
+            };
+            assert!(error.has_tag(buck2_error::ErrorTag::Input), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_mapped_defers_source_resolution() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let digest = DigestConfig::testing_default();
+        let input = directory_input("mapped", "cell_path/pkg/tree", digest)?;
+        let tree = shared_directory_input(&test_artifact_fs(&temp), &input, digest)?;
+        let fs = ArtifactFs::new(
+            CellResolver::testing_with_name_and_path(
+                CellName::testing_new("unrelated"),
+                CellRootPathBuf::new(path("other_cell")),
+            ),
+            BuckOutPathResolver::new(path("buck-out")),
+            temp.path().dupe(),
+        );
+        let paths = CommandExecutionPaths::new_shared_mapped(
+            tree,
+            &fs,
+            Vec::new(),
+            path("work"),
+            digest,
+            None,
+        )?;
+        let file = ForwardRelativePath::new("work/mapped/sub/deeper/file").unwrap();
+        assert!(find(Directory::as_ref(paths.input_directory()), file)?.is_some());
+        assert!(paths.map_input_source(file.to_buf()).is_err());
+        Ok(())
+    }
+
+    fn test_artifact_fs(temp: &ProjectRootTemp) -> ArtifactFs {
+        ArtifactFs::new(
+            CellResolver::testing_with_name_and_path(
+                CellName::testing_new("cell"),
+                CellRootPathBuf::new(path("cell_path")),
+            ),
+            BuckOutPathResolver::new(path("buck-out")),
+            temp.path().dupe(),
+        )
+    }
+
+    fn shared_directory_input(
+        fs: &ArtifactFs,
+        input: &MappedCommandInput,
+        digest: DigestConfig,
+    ) -> buck2_error::Result<Arc<MappedInputTree>> {
+        let artifact = Artifact::from(SourceArtifact::new(SourcePath::testing_new(
+            "cell//pkg",
+            "tree",
+        )));
+        let mut builder = MappedInputTreeBuilder::new();
+        builder.insert(fs, &artifact, &input.path, &input.value)?;
+        Ok(Arc::new(builder.finish(digest, &INTERNER)?))
+    }
+
+    fn artifact_output(name: &str, output_type: OutputType) -> CommandExecutionOutput {
+        CommandExecutionOutput::BuildArtifact {
+            path: artifact_path(name),
+            output_type,
+        }
     }
 }

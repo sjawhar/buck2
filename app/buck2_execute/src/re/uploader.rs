@@ -540,7 +540,115 @@ fn extract_file_extension(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use buck2_artifact::artifact::artifact_type::Artifact;
+    use buck2_artifact::artifact::source_artifact::SourceArtifact;
+    use buck2_common::file_ops::metadata::FileMetadata;
+    use buck2_core::cells::CellResolver;
+    use buck2_core::cells::cell_root_path::CellRootPathBuf;
+    use buck2_core::cells::name::CellName;
+    use buck2_core::fs::artifact_path_resolver::ArtifactFs;
+    use buck2_core::fs::buck_out_path::BuckOutPathResolver;
+    use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_core::package::source_path::SourcePath;
+    use buck2_directory::directory::find::find;
+    use buck2_fs::IoResultExt;
+    use buck2_fs::fs_util;
+    use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+
     use super::*;
+    use crate::directory::ActionDirectoryBuilder;
+    use crate::directory::INTERNER;
+    use crate::directory::insert_file;
+    use crate::execute::request::MappedCommandInput;
+    use crate::execute::request::MappedInputTreeBuilder;
+
+    #[test]
+    fn test_shared_mapped_upload_finds_original_directory_descendant() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let path = |s| ProjectRelativePath::unchecked_new(s).to_buf();
+        let fs = ArtifactFs::new(
+            CellResolver::testing_with_name_and_path(
+                CellName::testing_new("cell"),
+                CellRootPathBuf::new(path("sources")),
+            ),
+            BuckOutPathResolver::new(path("buck-out")),
+            temp.path().dupe(),
+        );
+        let contents = "directory descendant";
+        temp.write_file("sources/pkg/original/sub/file", contents);
+        let digest = DigestConfig::testing_default();
+        let file_digest =
+            TrackedFileDigest::from_content(contents.as_bytes(), digest.cas_digest_config());
+        let mut dir = ActionDirectoryBuilder::empty_non_exhaustive();
+        insert_file(
+            &mut dir,
+            path("sub/file"),
+            FileMetadata {
+                digest: file_digest.dupe(),
+                is_executable: false,
+            },
+        )?;
+        dir.mark_uniformly_exhaustive();
+        let value = ArtifactValue::dir(
+            dir.fingerprint(digest.as_directory_serializer())
+                .shared(&INTERNER),
+        );
+        let artifact = Artifact::from(SourceArtifact::new(SourcePath::testing_new(
+            "cell//pkg",
+            "original",
+        )));
+        let mut builder = MappedInputTreeBuilder::new();
+        builder.insert(&fs, &artifact, &path("mapped"), &value)?;
+        let shared = CommandExecutionPaths::new_shared_mapped(
+            Arc::new(builder.finish(digest, &INTERNER)?),
+            &fs,
+            Vec::new(),
+            path("work"),
+            digest,
+            None,
+        )?;
+        let explicit = CommandExecutionPaths::new_mapped(
+            vec![MappedCommandInput {
+                path: path("mapped"),
+                source: path("sources/pkg/original"),
+                value,
+                requires_materialization: false,
+            }],
+            Vec::new(),
+            path("work"),
+            digest,
+            None,
+        )?;
+        let ordinary =
+            CommandExecutionPaths::new(Vec::new(), Default::default(), &fs, digest, None)?;
+        let descendant = ForwardRelativePath::new("work/mapped/sub/file").unwrap();
+        for paths in [&shared, &explicit] {
+            let dir = UploadDirectory::Action(paths);
+            assert!(matches!(
+                find(Directory::as_ref(dir.directory()), descendant)?,
+                Some(DirectoryEntry::Leaf(ActionDirectoryMember::File(metadata)))
+                    if metadata.digest == file_digest
+            ));
+            let source = dir.source(descendant.to_buf())?;
+            assert_eq!(source.as_str(), "sources/pkg/original/sub/file");
+            assert_eq!(
+                fs_util::read_to_string(temp.path().resolve(&source)).categorize_internal()?,
+                contents,
+            );
+            let unknown = ForwardRelativePath::new("work/unknown/file").unwrap();
+            assert!(dir.source(unknown.to_buf()).is_err());
+        }
+        assert!(!ordinary.is_mapped());
+        assert_eq!(
+            UploadDirectory::Action(&ordinary)
+                .source(descendant.to_buf())?
+                .as_str(),
+            "work/mapped/sub/file",
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_upload_stats_to_proto() {

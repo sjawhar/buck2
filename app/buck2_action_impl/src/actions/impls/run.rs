@@ -38,6 +38,7 @@ use buck2_build_api::actions::impls::expanded_command_line::ExpandedCommandLineF
 use buck2_build_api::actions::impls::json::visit_json_artifacts;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_api::artifact_groups::ArtifactGroupValues;
+use buck2_build_api::artifact_groups::TransitiveSetProjectionKey;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact::StarlarkArtifact;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_value::StarlarkArtifactValue;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_output_artifact::FrozenStarlarkOutputArtifact;
@@ -160,7 +161,7 @@ use crate::actions::impls::run::dep_files::populate_dep_files;
 use crate::actions::impls::run::mapped_layout::MappedRunError;
 use crate::actions::impls::run::mapped_layout::MappedRunLayout;
 use crate::actions::impls::run::mapped_layout::ProjectedRunInputs;
-use crate::actions::impls::run::mapped_layout::ResolvedMappedRunLayout;
+use crate::actions::impls::run::mapped_layout::SharedMappedRunLayout;
 use crate::actions::impls::run::metadata::metadata_content;
 use crate::context::run::RunActionError;
 
@@ -913,7 +914,7 @@ impl RunAction {
         ctx: &dyn ActionExecutionCtx,
         mut visitor: Option<&mut RunActionVisitor<'v>>,
         declared_layout: &MappedRunLayout,
-        layout: &ResolvedMappedRunLayout<'_, '_>,
+        layout: &dyn ArtifactPathMapper,
     ) -> buck2_error::Result<(
         ExpandedCommandLine,
         ExpandedCommandLineDigestForDepFiles,
@@ -1026,6 +1027,38 @@ impl RunAction {
         })
     }
 
+    fn try_prepare_shared<'v>(
+        &'v self,
+        ctx: &dyn ActionExecutionCtx,
+        declared_layout: &MappedRunLayout,
+        roots: &[ValueTyped<'v, TransitiveSetJsonProjection<'v>>],
+    ) -> Option<(
+        ExpandedCommandLine,
+        ExpandedCommandLineDigestForDepFiles,
+        CommandExecutionPaths,
+    )> {
+        let declarations = self.projected_run_inputs(false).ok()?;
+        let tree = declared_layout.shared_inputs(ctx, roots, &declarations)?;
+        let resolver = SharedMappedRunLayout {
+            explicit: declared_layout,
+            tree: &tree,
+            fs: ctx.fs(),
+        };
+        let (expanded, digest, outputs) = self
+            .expand_mapped_command_line(ctx, None, declared_layout, &resolver)
+            .ok()?;
+        let paths = CommandExecutionPaths::new_shared_mapped(
+            tree,
+            ctx.fs(),
+            outputs,
+            declared_layout.working_directory.clone(),
+            ctx.digest_config(),
+            Some(&ctx.run_action_knobs().action_paths_interner),
+        )
+        .ok()?;
+        Some((expanded, digest, paths))
+    }
+
     async fn prepare<'v>(
         &'v self,
         visitor: &mut RunActionVisitor<'v>,
@@ -1041,33 +1074,41 @@ impl RunAction {
             self.inner.mapped_layout.as_deref()
         {
             let roots = self.values().artifact_path_projections.as_deref();
-            let layout = declared_layout.resolve(roots)?;
-            let (expanded, digest, outputs, inputs) = if roots.is_some() {
-                let declarations = self.projected_run_inputs(false)?;
-                let inputs = layout.execution_inputs(
-                    ctx,
-                    ctx.staged_inputs().map(|(_, values)| values),
-                    Some(&declarations),
-                )?;
-                let (expanded, digest, outputs) =
-                    self.expand_mapped_command_line(ctx, None, declared_layout, &layout)?;
-                (expanded, digest, outputs, inputs)
+            if let Some((expanded, digest, paths)) =
+                roots.and_then(|roots| self.try_prepare_shared(ctx, declared_layout, roots))
+            {
+                (expanded, digest, None, None, paths)
             } else {
-                let (expanded, digest, outputs) = self.expand_mapped_command_line(
-                    ctx,
-                    Some(&mut *visitor),
-                    declared_layout,
-                    &layout,
-                )?;
-                let inputs = layout.execution_inputs(
-                    ctx,
-                    visitor.inputs().map(|group| ctx.artifact_values(group)),
-                    None,
-                )?;
-                (expanded, digest, outputs, inputs)
-            };
-            let paths = layout.execution_paths(ctx, inputs, outputs)?;
-            (expanded, digest, None, None, paths)
+                // Replay from the start: only the existing preparation determines which
+                // error wins when a projected action cannot be proven valid.
+                let layout = declared_layout.resolve(roots)?;
+                let (expanded, digest, outputs, inputs) = if roots.is_some() {
+                    let declarations = self.projected_run_inputs(false)?;
+                    let inputs = layout.execution_inputs(
+                        ctx,
+                        ctx.staged_inputs().map(|(_, values)| values),
+                        Some(&declarations),
+                    )?;
+                    let (expanded, digest, outputs) =
+                        self.expand_mapped_command_line(ctx, None, declared_layout, &layout)?;
+                    (expanded, digest, outputs, inputs)
+                } else {
+                    let (expanded, digest, outputs) = self.expand_mapped_command_line(
+                        ctx,
+                        Some(&mut *visitor),
+                        declared_layout,
+                        &layout,
+                    )?;
+                    let inputs = layout.execution_inputs(
+                        ctx,
+                        visitor.inputs().map(|group| ctx.artifact_values(group)),
+                        None,
+                    )?;
+                    (expanded, digest, outputs, inputs)
+                };
+                let paths = layout.execution_paths(ctx, inputs, outputs)?;
+                (expanded, digest, None, None, paths)
+            }
         } else {
             let (expanded, digest, worker, salt) =
                 self.expand_command_line_and_worker(ctx, visitor)?;
@@ -1761,6 +1802,17 @@ impl Action for RunAction {
         artifact_visitor.expand_transitive_set_projections = self.inner.mapped_layout.is_some();
         self.visit_artifacts(&mut artifact_visitor)?;
         Ok(Cow::Owned(artifact_visitor.inputs.into_iter().collect()))
+    }
+
+    fn mapped_input_projections(&self) -> buck2_error::Result<Vec<TransitiveSetProjectionKey>> {
+        Ok(self
+            .values()
+            .artifact_path_projections
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|root| root.as_ref().mapped_projection_key())
+            .collect())
     }
 
     fn outputs(&self) -> Cow<'_, [BuildArtifact]> {
