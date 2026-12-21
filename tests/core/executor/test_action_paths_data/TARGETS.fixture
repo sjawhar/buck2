@@ -1,4 +1,4 @@
-load(":defs.bzl", "argv0", "copy", "copy_tset", "normal", "pair", "projected")
+load(":defs.bzl", "argv0", "check_mapped_root", "copy", "copy_tset", "normal", "pair", "projected")
 
 copy(name = "example", first = "a.txt", second = "b.txt")
 
@@ -38,3 +38,7 @@ copy(name = "path_only", case = "path_only", first = "a.txt", second = "b.txt")
 copy(name = "path_and_contents", case = "path_and_contents", first = "a.txt", second = "b.txt")
 
 projected(name = "projected", first = "a.txt", anchor = "b.txt")
+
+check_mapped_root(name = "private_root", mapped = True)
+
+check_mapped_root(name = "project_root_control", mapped = False)

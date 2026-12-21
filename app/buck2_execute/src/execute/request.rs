@@ -641,10 +641,7 @@ impl CommandExecutionRequest {
     }
 
     pub fn outputs(&self) -> impl Iterator<Item = CommandExecutionOutputRef<'_>> + '_ {
-        self.paths
-            .outputs
-            .iter()
-            .map(|output| output.output.as_ref())
+        self.paths.outputs_with_paths().map(|(output, _)| output)
     }
 
     pub fn env(&self) -> &BuckFixedSortedMap<String, String> {

@@ -432,18 +432,14 @@ impl ManagedRemoteExecutionClient {
         input_dir: &ActionImmutableDirectory,
         identity: Option<&ReActionIdentity<'_>>,
     ) -> buck2_error::Result<UploadStats> {
-        self.lock()?
-            .get()
-            .await?
-            .upload(
-                fs,
-                materializer,
-                blobs,
-                UploadDirectory::Project(dir_path, input_dir),
-                self.use_case,
-                identity,
-            )
-            .await
+        self.upload_directory(
+            fs,
+            materializer,
+            blobs,
+            UploadDirectory::Project(dir_path, input_dir),
+            identity,
+        )
+        .await
     }
 
     pub async fn upload_action(
@@ -454,17 +450,28 @@ impl ManagedRemoteExecutionClient {
         paths: &CommandExecutionPaths,
         identity: Option<&ReActionIdentity<'_>>,
     ) -> buck2_error::Result<UploadStats> {
+        self.upload_directory(
+            fs,
+            materializer,
+            blobs,
+            UploadDirectory::Action(paths),
+            identity,
+        )
+        .await
+    }
+
+    async fn upload_directory(
+        &self,
+        fs: &ProjectRoot,
+        materializer: &dyn Materializer,
+        blobs: &ActionBlobs,
+        directory: UploadDirectory<'_>,
+        identity: Option<&ReActionIdentity<'_>>,
+    ) -> buck2_error::Result<UploadStats> {
         self.lock()?
             .get()
             .await?
-            .upload(
-                fs,
-                materializer,
-                blobs,
-                UploadDirectory::Action(paths),
-                self.use_case,
-                identity,
-            )
+            .upload(fs, materializer, blobs, directory, self.use_case, identity)
             .await
     }
 

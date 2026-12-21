@@ -345,6 +345,7 @@ impl LocalExecutor {
         network_access: Option<NetworkAccess>,
         held: Arc<dyn Any + Send + Sync>,
     ) -> Result<LocalAttempt, CommandExecutionResult> {
+        let mapped_inputs = request.paths().mapped_inputs();
         let mapped = match executor_stage_async(
             buck2_data::LocalStage {
                 stage: Some(buck2_data::LocalPrepareOutputDirs {}.into()),
@@ -356,17 +357,12 @@ impl LocalExecutor {
                     &*self.blocking_executor,
                     cancellations,
                 );
-                if let Some(inputs) = request.paths().mapped_inputs() {
+                if let Some(inputs) = mapped_inputs {
                     create.await?;
                     let attempt = self
                         .blocking_executor
                         .execute_io_inline(|| {
-                            MappedAttempt::prepare(
-                                &self.artifact_fs,
-                                request.paths(),
-                                request.working_directory(),
-                                inputs,
-                            )
+                            MappedAttempt::prepare(&self.artifact_fs, request, inputs)
                         })
                         .await?;
                     buck2_error::Ok(Some(attempt))
@@ -382,7 +378,7 @@ impl LocalExecutor {
         {
             Ok(mapped) => mapped,
             Err(e) => {
-                let e = if request.paths().mapped_inputs().is_some() {
+                let e = if mapped_inputs.is_some() {
                     e.context("Error preparing local execution paths")
                 } else {
                     e
@@ -634,10 +630,10 @@ impl LocalExecutor {
         local_resource_holders: &[LocalResourceHolder],
         network_access: Option<NetworkAccess>,
     ) -> CommandExecutionResult {
-        let args = &request.all_args_vec();
-        if args.is_empty() {
+        let Some(executable) = request.all_args().next() else {
             return manager.error("no_args", LocalExecutionError::NoArgs);
-        }
+        };
+        let args = request.all_args_vec();
         let mapped = request.paths().mapped_inputs().is_some();
         if mapped && (request.worker().is_some() || !request.outputs_cleanup) {
             return manager.error(
@@ -655,7 +651,7 @@ impl LocalExecutor {
             return manager.cancel(
                 CommandExecutionKind::Local {
                     digest: action_digest.dupe(),
-                    command: args.to_vec(),
+                    command: args,
                     env: request.env().clone(),
                     working_directory: request.working_directory().to_owned(),
                     environment_rule,
@@ -848,7 +844,7 @@ impl LocalExecutor {
                     cancellations,
                     liveliness_observer,
                     &scratch_path,
-                    args,
+                    &args,
                     worker,
                     &env,
                     network_access,
@@ -870,7 +866,7 @@ impl LocalExecutor {
             } else {
                 CommandExecutionKind::Local {
                     digest: action_digest.dupe(),
-                    command: args.to_vec(),
+                    command: args,
                     env: request.env().clone(),
                     working_directory: mapped
                         .as_ref()
@@ -1008,8 +1004,7 @@ impl LocalExecutor {
                             CommandStdStreams::Local {
                                 stdout: Default::default(),
                                 stderr: format!(
-                                    "Spawning executable `{}` failed: {}",
-                                    args[0], reason
+                                    "Spawning executable `{executable}` failed: {reason}"
                                 )
                                 .into_bytes(),
                             },
@@ -1026,7 +1021,7 @@ impl LocalExecutor {
                         manager.worker_failure(
                             execution_kind,
                             // Could probably use a better error message.
-                            format!("Spawning executable `{}` failed: {}", args[0], reason),
+                            format!("Spawning executable `{executable}` failed: {reason}"),
                             *timing,
                         )
                     }

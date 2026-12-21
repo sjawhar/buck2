@@ -93,6 +93,28 @@ normal = rule(
     },
 )
 
+def _check_mapped_root(ctx):
+    out = ctx.actions.declare_output("result.txt", has_content_based_path = False)
+    output = out.as_output()
+    script = """
+        if test -e TARGETS.fixture; then
+            echo 'fixture build file is visible' >&2
+            exit 17
+        fi
+        printf 'private root\\n' > "$1"
+    """
+    ctx.actions.run(
+        ["/bin/sh", "-ec", script, "check_root", output],
+        category = "check_mapped_root",
+        **({"artifact_paths": [(output, "result.txt")]} if ctx.attrs.mapped else {}),
+    )
+    return [DefaultInfo(default_output = out)]
+
+check_mapped_root = rule(
+    impl = _check_mapped_root,
+    attrs = {"mapped": attrs.bool()},
+)
+
 def _argv0(ctx):
     shell = ctx.actions.declare_output("shell", has_content_based_path = False)
     ctx.actions.run(["/bin/cp", "-p", "/bin/bash", shell.as_output()], category = "copy_shell", local_only = True)

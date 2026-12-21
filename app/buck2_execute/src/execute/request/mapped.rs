@@ -70,7 +70,6 @@ impl CommandExecutionPaths {
         inputs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
         outputs.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
-        let mut seen = BuckMutSet::default();
         let outputs = outputs
             .into_iter()
             .map(|(output, path)| {
@@ -90,9 +89,12 @@ impl CommandExecutionPaths {
                 Ok(CommandOutputPath { output, resolved })
             })
             .collect::<buck2_error::Result<Vec<_>>>()?;
-        for output in &outputs {
-            if !seen.insert(&output.output) {
-                return Err(internal_error!("Multiple paths for the same action output"));
+        {
+            let mut seen = BuckMutSet::with_capacity_and_hasher(outputs.len(), Default::default());
+            for output in &outputs {
+                if !seen.insert(&output.output) {
+                    return Err(internal_error!("Multiple paths for the same action output"));
+                }
             }
         }
         if !working_directory.is_empty() {
@@ -144,8 +146,7 @@ impl CommandExecutionPaths {
         };
         let path = <&ProjectRelativePath>::from(&*path).strip_prefix(&layout.working_directory)?;
         let path = <&ProjectRelativePath>::from(path);
-        let mut prefix = Some(path);
-        while let Some(candidate) = prefix {
+        for candidate in std::iter::successors(Some(path), |&path| path.parent()) {
             if let Ok(index) = layout
                 .inputs
                 .binary_search_by(|input| input.path.as_str().cmp(candidate.as_str()))
@@ -154,7 +155,6 @@ impl CommandExecutionPaths {
                     .source
                     .join(path.strip_prefix(candidate)?));
             }
-            prefix = candidate.parent();
         }
         Err(internal_error!(
             "No original artifact for action input `{path}`"

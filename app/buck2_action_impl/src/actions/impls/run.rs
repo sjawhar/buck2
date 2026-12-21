@@ -108,6 +108,7 @@ use buck2_execute::re::client::is_induced_cache_miss;
 use buck2_execute::re::presence::NegativeCache;
 use buck2_fs::fs_util;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
+use buck2_hash::BuckFixedInsertionMap;
 use buck2_hash::BuckFixedSortedMap;
 use buck2_hash::BuckFixedSortedSet;
 use buck2_hash::BuckMutInsertionMap;
@@ -552,6 +553,19 @@ impl ArtifactPathMapper for PathOnlyAwareDepFilesPlaceholderMapper<'_> {
     }
 }
 
+fn render_env_argument<'v>(
+    value: &dyn CommandLineArgLike<'v>,
+    artifact_path_mapping: &dyn ArtifactPathMapper,
+    fs: &ExecutorFs<'_>,
+) -> buck2_error::Result<SingletonCommandLineSink> {
+    let mut sink = SingletonCommandLineSink::new();
+    let mut builder = CommandLineBuilder::new(&mut sink, artifact_path_mapping, fs);
+    builder.push_scope_delimiter(" ");
+    value.add_to_command_line(&mut builder)?;
+    builder.pop_scope();
+    Ok(sink)
+}
+
 impl RunAction {
     fn visit_artifacts<'a>(
         &'a self,
@@ -688,11 +702,7 @@ impl RunAction {
                 .map(|(k, v)| {
                     v.visit_artifacts(&mut local_worker_visitor)?;
 
-                    let mut env = SingletonCommandLineSink::new();
-                    let mut env_fmt = CommandLineBuilder::new(&mut env, &artifact_path_mapping, fs);
-                    env_fmt.push_scope_delimiter(" ");
-                    v.add_to_command_line(&mut env_fmt)?;
-                    env_fmt.pop_scope();
+                    let env = render_env_argument(v, &artifact_path_mapping, fs)?;
 
                     command_line_digest_for_dep_files.push_arg(Cow::Borrowed(k));
                     v.add_to_command_line(&mut CommandLineBuilder::new(
@@ -795,11 +805,7 @@ impl RunAction {
             .map(|(k, v)| {
                 v.visit_artifacts(artifact_visitor)?;
 
-                let mut env = SingletonCommandLineSink::new();
-                let mut env_fmt = CommandLineBuilder::new(&mut env, &artifact_path_mapping, fs);
-                env_fmt.push_scope_delimiter(" ");
-                v.add_to_command_line(&mut env_fmt)?;
-                env_fmt.pop_scope();
+                let env = render_env_argument(v, &artifact_path_mapping, fs)?;
 
                 command_line_digest_for_dep_files.push_arg(Cow::Borrowed(k));
                 v.add_to_command_line(&mut CommandLineBuilder::new(
@@ -869,7 +875,11 @@ impl RunAction {
         ctx: &dyn ActionExecutionCtx,
         visitor: &mut RunActionVisitor<'v>,
         layout: &MappedRunLayout,
-    ) -> buck2_error::Result<(ExpandedCommandLine, ExpandedCommandLineDigestForDepFiles)> {
+    ) -> buck2_error::Result<(
+        ExpandedCommandLine,
+        ExpandedCommandLineDigestForDepFiles,
+        Vec<(CommandExecutionOutput, ProjectRelativePathBuf)>,
+    )> {
         let fs = ctx.executor_fs();
         let values = Self::unpack(self.values())?;
         let mut exe = Vec::new();
@@ -887,11 +897,7 @@ impl RunAction {
             .into_iter()
             .map(|(key, value)| {
                 value.visit_artifacts(visitor)?;
-                let mut sink = SingletonCommandLineSink::new();
-                let mut builder = CommandLineBuilder::new(&mut sink, layout, &fs);
-                builder.push_scope_delimiter(" ");
-                value.add_to_command_line(&mut builder)?;
-                builder.pop_scope();
+                let sink = render_env_argument(value, layout, &fs)?;
                 Ok((key.to_owned(), sink.finalize()?))
             })
             .collect::<buck2_error::Result<BuckFixedSortedMap<_, _>>>()?;
@@ -900,14 +906,13 @@ impl RunAction {
             return Err(MappedRunError::Unsupported("salt_hidden").into());
         }
 
-        // The in-process and persisted local action cache match the command fingerprint and
-        // input-tree digest, not the remote action key. Include the output correspondence
-        // even for outputs that the rule does not render in the command.
         let mut digest = ExpandedCommandLineFingerprinter::new();
         digest.push_bytes(b"buck2.run.mapped.v1");
         digest.push_bytes(layout.working_directory.as_str().as_bytes());
         digest.push_count();
-        for output in self.outputs.iter() {
+        let outputs = self.outputs.as_slice();
+        let mut fingerprinted_outputs = Vec::with_capacity(outputs.len());
+        for output in outputs {
             let path = output.get_path();
             let mapped = layout
                 .outputs
@@ -915,6 +920,13 @@ impl RunAction {
                 .internal_error("Missing mapped output after registration")?;
             digest.push_bytes(path.path().as_str().as_bytes());
             digest.push_bytes(mapped.as_str().as_bytes());
+            fingerprinted_outputs.push((
+                CommandExecutionOutput::BuildArtifact {
+                    path: path.dupe(),
+                    output_type: output.output_type(),
+                },
+                mapped.clone(),
+            ));
         }
         digest.push_count();
         for values in [&exe, &args] {
@@ -928,7 +940,11 @@ impl RunAction {
             digest.push_bytes(value.as_bytes());
         }
         digest.push_count();
-        Ok((ExpandedCommandLine { exe, args, env }, digest.finalize()))
+        Ok((
+            ExpandedCommandLine { exe, args, env },
+            digest.finalize(),
+            fingerprinted_outputs,
+        ))
     }
 
     pub(crate) fn new(
@@ -973,13 +989,15 @@ impl RunAction {
         ExpandedCommandLineDigestForDepFiles,
         HostSharingRequirements,
     )> {
-        let layout = self.inner.mapped_layout.as_deref();
-        let (expanded, expanded_command_line_digest_for_dep_files, worker, salt) =
-            if let Some(layout) = layout {
-                let (expanded, digest) = self.expand_mapped_command_line(ctx, visitor, layout)?;
-                (expanded, digest, None, None)
+        let (expanded, expanded_command_line_digest_for_dep_files, worker, salt, mapped_outputs) =
+            if let Some(layout) = self.inner.mapped_layout.as_deref() {
+                let (expanded, digest, outputs) =
+                    self.expand_mapped_command_line(ctx, visitor, layout)?;
+                (expanded, digest, None, None, Some((layout, outputs)))
             } else {
-                self.expand_command_line_and_worker(ctx, visitor)?
+                let (expanded, digest, worker, salt) =
+                    self.expand_command_line_and_worker(ctx, visitor)?;
+                (expanded, digest, worker, salt, None)
             };
 
         let executor_fs = ctx.executor_fs();
@@ -987,8 +1005,8 @@ impl RunAction {
 
         let mut extra_env = Vec::new();
         let mut shared_content_based_paths = Vec::new();
-        let paths = if let Some(layout) = layout {
-            layout.execution_paths(ctx, visitor.inputs(), self.outputs.as_slice())?
+        let paths = if let Some((layout, outputs)) = mapped_outputs {
+            layout.execution_paths(ctx, visitor.inputs(), outputs)?
         } else {
             let mut inputs = visitor
                 .inputs()
@@ -1612,6 +1630,24 @@ impl<'v> CommandLineArtifactVisitor<'v> for RunActionVisitor<'v> {
     }
 }
 
+fn has_complete_mapped_outputs(
+    declared_paths: &BuckFixedInsertionMap<BuildArtifactPath, ProjectRelativePathBuf>,
+    outputs: &BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
+) -> bool {
+    outputs.len() == declared_paths.len()
+        && outputs.iter().all(|(output, value)| match output {
+            CommandExecutionOutput::BuildArtifact { path, output_type } => {
+                declared_paths.contains_key(path)
+                    && match output_type {
+                        OutputType::FileOrDirectory => true,
+                        OutputType::Directory => value.is_dir(),
+                        OutputType::File => !value.is_dir(),
+                    }
+            }
+            CommandExecutionOutput::TestPath { .. } => false,
+        })
+}
+
 impl RunAction {
     /// Execute for offline builds by restoring from cache.
     /// Returns None if cache miss, Some if hit.
@@ -1877,23 +1913,9 @@ impl Action for RunAction {
             .mapped_layout
             .as_ref()
             .map(|layout| &layout.outputs);
-        // An exit code of zero does not mean every declared output was produced. The action
-        // executor reports that error after this method returns, so do not cache such results.
         let valid_for_cache = result.was_success()
-            && mapped_outputs.is_none_or(|paths| {
-                result.outputs.len() == paths.len()
-                    && result.outputs.iter().all(|(output, value)| match output {
-                        CommandExecutionOutput::BuildArtifact { path, output_type } => {
-                            paths.contains_key(path)
-                                && match output_type {
-                                    OutputType::FileOrDirectory => true,
-                                    OutputType::Directory => value.is_dir(),
-                                    OutputType::File => !value.is_dir(),
-                                }
-                        }
-                        CommandExecutionOutput::TestPath { .. } => false,
-                    })
-            });
+            && mapped_outputs
+                .is_none_or(|paths| has_complete_mapped_outputs(paths, &result.outputs));
         // If there is a dep file entry AND if dep file cache upload is enabled, upload it
         if valid_for_cache
             && !result.was_served_by_remote_dep_file_cache()

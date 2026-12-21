@@ -34,7 +34,7 @@ use buck2_error::buck2_error;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::directory::ActionDirectoryMember;
 use buck2_execute::directory::ActionDirectoryRef;
-use buck2_execute::execute::request::CommandExecutionPaths;
+use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::MappedCommandInput;
 use buck2_fs::IoResultExt;
 use buck2_fs::fs_util;
@@ -51,20 +51,19 @@ pub(super) struct MappedAttempt {
 impl MappedAttempt {
     pub(super) fn prepare(
         artifact_fs: &ArtifactFs,
-        paths: &CommandExecutionPaths,
-        working_directory: &ProjectRelativePath,
+        request: &CommandExecutionRequest,
         inputs: &[MappedCommandInput],
     ) -> buck2_error::Result<Self> {
+        let paths = request.paths();
         let fs = artifact_fs.fs();
-        // The optional idle scratch sweep can remove attempts left by a stopped daemon.
         let scratch_root = fs.resolve(
             artifact_fs
                 .buck_out_path_resolver()
                 .root()
                 .join(ForwardRelativePath::unchecked_new("tmp")),
         );
-        let root = new_attempt_root(&scratch_root)?;
-        let cwd = root.path().join(working_directory);
+        let root = claim_fresh_attempt_root(&scratch_root)?;
+        let cwd = root.path().join(request.working_directory());
         fs_util::create_dir_all(&cwd)?;
         let mut directories = BuckMutSet::default();
         for path in paths
@@ -188,9 +187,7 @@ fn source_metadata(path: &AbsNormPath, materialized: bool) -> buck2_error::Resul
     metadata.categorize_internal()
 }
 
-// Claim the directory before installing the cleanup guard: a stale directory can survive
-// a daemon restart, and a new daemon must not remove it when trying to claim a name.
-fn new_attempt_root(scratch_root: &AbsNormPath) -> buck2_error::Result<TempPath> {
+fn claim_fresh_attempt_root(scratch_root: &AbsNormPath) -> buck2_error::Result<TempPath> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     fs_util::create_dir_all(scratch_root)?;
     let builder = DirBuilder::new();

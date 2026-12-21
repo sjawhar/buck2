@@ -480,8 +480,6 @@ impl CasDownloader<'_> {
         info: &CasDownloadInfo,
         phases: &mut DownloadPhases,
     ) -> buck2_error::Result<BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>> {
-        // Build the directory used to extract output values for the materializer.
-        // Only unmapped outputs can refer back to inputs at their original paths.
         phases.tree_count = output_spec.output_directories().len() as u64;
         let mut start = Instant::now();
         let mapped = paths.mapped_working_directory().is_some();

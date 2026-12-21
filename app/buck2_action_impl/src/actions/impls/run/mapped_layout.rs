@@ -14,7 +14,6 @@ use buck2_artifact::artifact::artifact_path::BuildArtifactPathRef;
 use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_artifact::artifact::artifact_type::BaseArtifactKind;
 use buck2_artifact::artifact::artifact_type::OutputArtifact;
-use buck2_artifact::artifact::build_artifact::BuildArtifact;
 use buck2_build_api::actions::ActionExecutionCtx;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_api::artifact_groups::ArtifactGroupValues;
@@ -78,6 +77,10 @@ pub(crate) enum MappedRunError {
     MissingArtifact(String),
     #[error("Unreferenced `artifact_paths` entry for input artifact `{0}`")]
     UnreferencedInput(String),
+    #[error(
+        "Path-only mapped artifact `{0}` must also be declared as an input (for example in `hidden`)"
+    )]
+    MappedPathOnlyInput(ArtifactGroup),
 }
 
 #[derive(Debug, Allocative, Pagable)]
@@ -174,7 +177,7 @@ impl MappedRunLayout {
         &self,
         ctx: &dyn ActionExecutionCtx,
         groups: impl Iterator<Item = &'a ArtifactGroup>,
-        outputs: &[BuildArtifact],
+        outputs: Vec<(CommandExecutionOutput, ProjectRelativePathBuf)>,
     ) -> buck2_error::Result<CommandExecutionPaths> {
         let executor_fs = ctx.executor_fs();
         let fs = executor_fs.fs();
@@ -206,23 +209,6 @@ impl MappedRunLayout {
                 }
             }
         }
-        let outputs = outputs
-            .iter()
-            .map(|artifact| {
-                let path = artifact.get_path();
-                let mapped = self
-                    .outputs
-                    .get(path)
-                    .internal_error("Missing mapped output after registration")?;
-                Ok((
-                    CommandExecutionOutput::BuildArtifact {
-                        path: path.dupe(),
-                        output_type: artifact.output_type(),
-                    },
-                    mapped.clone(),
-                ))
-            })
-            .collect::<buck2_error::Result<Vec<_>>>()?;
         CommandExecutionPaths::new_mapped(
             inputs,
             outputs,

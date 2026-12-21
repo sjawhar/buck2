@@ -267,3 +267,25 @@ async fn test_default_action_digest_is_unchanged(buck: &Buck) -> anyhow::Result<
     assert_ne!(local_action_digest(buck).await?, original);
     Ok(())
 }
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_mapped_root_excludes_the_project_build_file(buck: &Buck) -> anyhow::Result<()> {
+    buck.build(&[
+        "//:project_root_control",
+        "--local-only",
+        "--no-remote-cache",
+    ])
+    .await
+    .expect_failure()
+    .assert_stderr_matches(
+        r"(?m-s)^[^\r\n]*Stderr:[ \t\r\n]*fixture build file is visible[ \t\r]*$",
+    );
+
+    let target = "//:private_root";
+    let build = buck
+        .build(&[target, "--local-only", "--no-remote-cache"])
+        .await?;
+    let output = build.build_report()?.output_for_target(target)?;
+    assert_eq!(std::fs::read(output)?, b"private root\n");
+    Ok(())
+}

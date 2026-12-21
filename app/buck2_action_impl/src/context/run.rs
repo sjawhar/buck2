@@ -109,10 +109,6 @@ pub(crate) enum RunActionError {
     )]
     ArtifactVisitRecursionLimitExceeded,
     #[error(
-        "Path-only mapped artifact `{0}` must also be declared as an input (for example in `hidden`)"
-    )]
-    MappedPathOnlyInput(ArtifactGroup),
-    #[error(
         "`{}` was marked to be materialized on failure but is not declared as an output of the action.", .path
     )]
     FailedActionArtifactNotDeclared { path: String },
@@ -404,6 +400,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
 
         struct RunCommandArtifactVisitor<'v> {
             inner: SimpleCommandLineArtifactVisitor<'v>,
+            mapped: bool,
             tagged_outputs: BuckMutMap<ArtifactTag, Vec<OutputArtifact<'v>>>,
             depth: u64,
             dep_file_artifact_tags: Option<BuckMutInsertionSet<&'v ArtifactTag>>,
@@ -415,7 +412,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         impl<'v> RunCommandArtifactVisitor<'v> {
             fn new(
                 dep_files: ValueOf<'v, StarlarkDict<'v, StarlarkStr, ArtifactTag>>,
-                expand_transitive_set_projections: bool,
+                mapped: bool,
             ) -> buck2_error::Result<Self> {
                 // Without dep files no input is looked up in the set, which is most actions.
                 let dep_file_artifact_tags = if dep_files.dict().is_empty() {
@@ -428,10 +425,9 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
                     }
                     Some(tags)
                 };
-                let mut inner = SimpleCommandLineArtifactVisitor::new();
-                inner.expand_transitive_set_projections = expand_transitive_set_projections;
                 Ok(Self {
-                    inner,
+                    inner: SimpleCommandLineArtifactVisitor::new(),
+                    mapped,
                     tagged_outputs: BuckMutMap::default(),
                     depth: 0,
                     dep_file_artifact_tags,
@@ -453,7 +449,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
                 match requires {
                     Requires::Contents => {}
                     Requires::Path if hidden => return,
-                    Requires::Path if self.inner.expand_transitive_set_projections => {
+                    Requires::Path if self.mapped => {
                         self.mapped_path_only_inputs.insert(input);
                         return;
                     }
@@ -513,7 +509,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             }
 
             fn expand_transitive_set_projections(&self) -> bool {
-                self.inner.expand_transitive_set_projections
+                self.mapped
             }
         }
 
@@ -599,7 +595,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             for input in mapped_path_only_inputs {
                 if !artifacts.inputs.contains(&input) {
                     return Err(
-                        buck2_error::Error::from(RunActionError::MappedPathOnlyInput(input)).into(),
+                        buck2_error::Error::from(MappedRunError::MappedPathOnlyInput(input)).into(),
                     );
                 }
             }
