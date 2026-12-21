@@ -912,6 +912,7 @@ impl RunAction {
         digest.push_count();
         let outputs = self.outputs.as_slice();
         let mut fingerprinted_outputs = Vec::with_capacity(outputs.len());
+        // The local reuse key needs the output mapping even for outputs absent from argv.
         for output in outputs {
             let path = output.get_path();
             let mapped = layout
@@ -989,25 +990,18 @@ impl RunAction {
         ExpandedCommandLineDigestForDepFiles,
         HostSharingRequirements,
     )> {
-        let (expanded, expanded_command_line_digest_for_dep_files, worker, salt, mapped_outputs) =
-            if let Some(layout) = self.inner.mapped_layout.as_deref() {
-                let (expanded, digest, outputs) =
-                    self.expand_mapped_command_line(ctx, visitor, layout)?;
-                (expanded, digest, None, None, Some((layout, outputs)))
-            } else {
-                let (expanded, digest, worker, salt) =
-                    self.expand_command_line_and_worker(ctx, visitor)?;
-                (expanded, digest, worker, salt, None)
-            };
-
-        let executor_fs = ctx.executor_fs();
-        let fs = executor_fs.fs();
-
         let mut extra_env = Vec::new();
         let mut shared_content_based_paths = Vec::new();
-        let paths = if let Some((layout, outputs)) = mapped_outputs {
-            layout.execution_paths(ctx, visitor.inputs(), outputs)?
+        let layout = self.inner.mapped_layout.as_deref();
+        let (expanded, digest, worker, salt, paths) = if let Some(layout) = layout {
+            let (expanded, digest, outputs) =
+                self.expand_mapped_command_line(ctx, visitor, layout)?;
+            let paths = layout.execution_paths(ctx, visitor.inputs(), outputs)?;
+            (expanded, digest, None, None, paths)
         } else {
+            let (expanded, digest, worker, salt) =
+                self.expand_command_line_and_worker(ctx, visitor)?;
+            let executor_fs = ctx.executor_fs();
             let mut inputs = visitor
                 .inputs()
                 .map(|group| {
@@ -1025,7 +1019,7 @@ impl RunAction {
                     &mut extra_env,
                 )?;
             }
-            CommandExecutionPaths::new(
+            let paths = CommandExecutionPaths::new(
                 inputs,
                 self.outputs
                     .iter()
@@ -1037,9 +1031,11 @@ impl RunAction {
                 ctx.fs(),
                 ctx.digest_config(),
                 Some(&ctx.run_action_knobs().action_paths_interner),
-            )?
+            )?;
+            (expanded, digest, worker, salt, paths)
         };
 
+        let fs = ctx.fs();
         for output in self.outputs.iter() {
             if output.get_path().is_content_based_path() {
                 let full_path = fs.buck_out_path_resolver().resolve_gen(
@@ -1071,7 +1067,7 @@ impl RunAction {
                 worker,
                 salt,
             },
-            expanded_command_line_digest_for_dep_files,
+            digest,
             host_sharing_requirements,
         ))
     }
