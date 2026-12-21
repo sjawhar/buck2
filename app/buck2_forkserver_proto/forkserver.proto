@@ -56,6 +56,8 @@ message CommandRequest {
   // The command then adopts its orphaned descendants, which stay zombies until
   // it exits.
   optional bool kill_detached_descendants = 20;
+  // The client supplied the execution root, argv and complete environment for this attempt.
+  bool mapped_execution = 21;
 }
 
 message WorkingDirectory {

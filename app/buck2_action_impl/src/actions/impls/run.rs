@@ -21,6 +21,7 @@ use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_artifact::artifact::artifact_type::BaseArtifactKind;
 use buck2_artifact::artifact::artifact_type::OutputArtifact;
 use buck2_artifact::artifact::build_artifact::BuildArtifact;
+use buck2_artifact::artifact::output_type::OutputType;
 use buck2_build_api::actions::Action;
 use buck2_build_api::actions::ActionExecutionCtx;
 use buck2_build_api::actions::UnregisteredAction;
@@ -153,11 +154,14 @@ use crate::actions::impls::run::dep_files::DepFilesCommandLineVisitor;
 use crate::actions::impls::run::dep_files::RunActionDepFiles;
 use crate::actions::impls::run::dep_files::make_dep_file_bundle;
 use crate::actions::impls::run::dep_files::populate_dep_files;
+use crate::actions::impls::run::mapped_layout::MappedRunError;
+use crate::actions::impls::run::mapped_layout::MappedRunLayout;
 use crate::actions::impls::run::metadata::metadata_content;
 use crate::context::run::RunActionError;
 
 pub(crate) mod audit_dep_files;
 pub(crate) mod dep_files;
+pub(crate) mod mapped_layout;
 mod metadata;
 
 #[derive(Debug, Allocative, Pagable)]
@@ -312,6 +316,8 @@ pub(crate) struct UnregisteredRunAction {
     pub(crate) dep_files: RunActionDepFiles,
     // Since this is usually None, use a Box to reduce memory.
     pub(crate) metadata_param: Option<Box<MetadataParameter>>,
+    pub(crate) mapped_layout: Option<Box<MappedRunLayout>>,
+    pub(crate) scratch: bool,
     pub(crate) no_outputs_cleanup: bool,
     pub(crate) incremental_remote_outputs: bool,
     pub(crate) allow_cache_upload: Option<bool>,
@@ -841,6 +847,11 @@ impl RunAction {
             Some(salt)
         };
 
+        if !self.inner.scratch {
+            command_line_digest_for_dep_files.push_bytes(b"buck2.run.no-scratch.v1");
+            command_line_digest_for_dep_files.push_count();
+        }
+
         Ok((
             ExpandedCommandLine {
                 exe: exe_rendered,
@@ -851,6 +862,73 @@ impl RunAction {
             worker,
             salt,
         ))
+    }
+
+    fn expand_mapped_command_line<'v>(
+        &'v self,
+        ctx: &dyn ActionExecutionCtx,
+        visitor: &mut RunActionVisitor<'v>,
+        layout: &MappedRunLayout,
+    ) -> buck2_error::Result<(ExpandedCommandLine, ExpandedCommandLineDigestForDepFiles)> {
+        let fs = ctx.executor_fs();
+        let values = Self::unpack(self.values())?;
+        let mut exe = Vec::new();
+        values.exe.visit_artifacts(visitor)?;
+        values
+            .exe
+            .add_to_command_line(&mut CommandLineBuilder::new(&mut exe, layout, &fs))?;
+        let mut args = Vec::new();
+        values.args.visit_artifacts(visitor)?;
+        values
+            .args
+            .add_to_command_line(&mut CommandLineBuilder::new(&mut args, layout, &fs))?;
+        let env = values
+            .env
+            .into_iter()
+            .map(|(key, value)| {
+                value.visit_artifacts(visitor)?;
+                let mut sink = SingletonCommandLineSink::new();
+                let mut builder = CommandLineBuilder::new(&mut sink, layout, &fs);
+                builder.push_scope_delimiter(" ");
+                value.add_to_command_line(&mut builder)?;
+                builder.pop_scope();
+                Ok((key.to_owned(), sink.finalize()?))
+            })
+            .collect::<buck2_error::Result<BuckFixedSortedMap<_, _>>>()?;
+
+        if !visitor.digest_inputs.is_empty() {
+            return Err(MappedRunError::Unsupported("salt_hidden").into());
+        }
+
+        // The in-process and persisted local action cache match the command fingerprint and
+        // input-tree digest, not the remote action key. Include the output correspondence
+        // even for outputs that the rule does not render in the command.
+        let mut digest = ExpandedCommandLineFingerprinter::new();
+        digest.push_bytes(b"buck2.run.mapped.v1");
+        digest.push_bytes(layout.working_directory.as_str().as_bytes());
+        digest.push_count();
+        for output in self.outputs.iter() {
+            let path = output.get_path();
+            let mapped = layout
+                .outputs
+                .get(path)
+                .internal_error("Missing mapped output after registration")?;
+            digest.push_bytes(path.path().as_str().as_bytes());
+            digest.push_bytes(mapped.as_str().as_bytes());
+        }
+        digest.push_count();
+        for values in [&exe, &args] {
+            for value in values {
+                digest.push_bytes(value.as_bytes());
+            }
+            digest.push_count();
+        }
+        for (key, value) in env.iter() {
+            digest.push_bytes(key.as_bytes());
+            digest.push_bytes(value.as_bytes());
+        }
+        digest.push_count();
+        Ok((ExpandedCommandLine { exe, args, env }, digest.finalize()))
     }
 
     pub(crate) fn new(
@@ -895,36 +973,54 @@ impl RunAction {
         ExpandedCommandLineDigestForDepFiles,
         HostSharingRequirements,
     )> {
+        let layout = self.inner.mapped_layout.as_deref();
         let (expanded, expanded_command_line_digest_for_dep_files, worker, salt) =
-            self.expand_command_line_and_worker(ctx, visitor)?;
+            if let Some(layout) = layout {
+                let (expanded, digest) = self.expand_mapped_command_line(ctx, visitor, layout)?;
+                (expanded, digest, None, None)
+            } else {
+                self.expand_command_line_and_worker(ctx, visitor)?
+            };
 
         let executor_fs = ctx.executor_fs();
         let fs = executor_fs.fs();
 
-        // TODO (@torozco): At this point, might as well just receive the list already. Finding
-        // those things in a HashMap is just not very useful.
-        let artifact_inputs: Vec<&ArtifactGroupValues> = visitor
-            .inputs()
-            .map(|group| ctx.artifact_values(group))
-            .collect();
-
-        let mut inputs: Vec<CommandExecutionInput> = artifact_inputs[..]
-            .iter()
-            .map(|&i| CommandExecutionInput::Artifact(Box::new(i.dupe())))
-            .collect::<Vec<_>>();
-
         let mut extra_env = Vec::new();
-        self.prepare_action_metadata(ctx, &executor_fs, visitor, &mut inputs, &mut extra_env)
-            .await?;
-
         let mut shared_content_based_paths = Vec::new();
-        self.prepare_scratch_path(
-            ctx,
-            &executor_fs,
-            &mut inputs,
-            &mut shared_content_based_paths,
-            &mut extra_env,
-        )?;
+        let paths = if let Some(layout) = layout {
+            layout.execution_paths(ctx, visitor.inputs(), self.outputs.as_slice())?
+        } else {
+            let mut inputs = visitor
+                .inputs()
+                .map(|group| {
+                    CommandExecutionInput::Artifact(Box::new(ctx.artifact_values(group).dupe()))
+                })
+                .collect();
+            self.prepare_action_metadata(ctx, &executor_fs, visitor, &mut inputs, &mut extra_env)
+                .await?;
+            if self.inner.scratch {
+                self.prepare_scratch_path(
+                    ctx,
+                    &executor_fs,
+                    &mut inputs,
+                    &mut shared_content_based_paths,
+                    &mut extra_env,
+                )?;
+            }
+            CommandExecutionPaths::new(
+                inputs,
+                self.outputs
+                    .iter()
+                    .map(|b| CommandExecutionOutput::BuildArtifact {
+                        path: b.get_path().dupe(),
+                        output_type: b.output_type(),
+                    })
+                    .collect(),
+                ctx.fs(),
+                ctx.digest_config(),
+                Some(&ctx.run_action_knobs().action_paths_interner),
+            )?
+        };
 
         for output in self.outputs.iter() {
             if output.get_path().is_content_based_path() {
@@ -948,20 +1044,6 @@ impl RunAction {
         } else {
             HostSharingRequirements::Shared(self.inner.weight)
         };
-
-        let paths = CommandExecutionPaths::new(
-            inputs,
-            self.outputs
-                .iter()
-                .map(|b| CommandExecutionOutput::BuildArtifact {
-                    path: b.get_path().dupe(),
-                    output_type: b.output_type(),
-                })
-                .collect(),
-            ctx.fs(),
-            ctx.digest_config(),
-            Some(&ctx.run_action_knobs().action_paths_interner),
-        )?;
 
         Ok((
             PreparedRunAction {
@@ -1120,13 +1202,7 @@ impl RunAction {
         ctx: &mut dyn ActionExecutionCtx,
         mut waiting_data: WaitingData,
     ) -> Result<ExecuteResult, ExecuteError> {
-        let incremental_action_ignore_tags = self
-            .inner
-            .metadata_param
-            .as_ref()
-            .map(|metadata_param| &metadata_param.ignore_tags);
-        let mut run_action_visitor =
-            RunActionVisitor::new(&self.inner.dep_files, incremental_action_ignore_tags);
+        let mut run_action_visitor = RunActionVisitor::new(&self.inner);
         waiting_data.start_waiting_category_now(WaitingCategory::PreparingAction);
         let prepare_start = Instant::now();
         let (prepared_run_action, cmdline_digest_for_dep_files, host_sharing_requirements) =
@@ -1468,18 +1544,20 @@ pub struct RunActionVisitor<'a> {
     incremental_metadata_ignore_tags: Option<&'a BuckFixedSortedSet<ArtifactTag>>,
     /// Built but never materialized; folded into the action key as a salt.
     digest_inputs: BuckMutInsertionSet<ArtifactGroup>,
+    expand_transitive_set_projections: bool,
 }
 
 impl<'a> RunActionVisitor<'a> {
-    pub(crate) fn new(
-        dep_files: &'a RunActionDepFiles,
-        incremental_metadata_ignore_tags: Option<&'a BuckFixedSortedSet<ArtifactTag>>,
-    ) -> Self {
+    fn new(action: &'a UnregisteredRunAction) -> Self {
         Self {
-            dep_files_visitor: DepFilesCommandLineVisitor::new(dep_files),
+            dep_files_visitor: DepFilesCommandLineVisitor::new(&action.dep_files),
             incremental_metadata_inputs: Vec::new(),
-            incremental_metadata_ignore_tags,
+            incremental_metadata_ignore_tags: action
+                .metadata_param
+                .as_ref()
+                .map(|metadata_param| &metadata_param.ignore_tags),
             digest_inputs: BuckMutInsertionSet::default(),
+            expand_transitive_set_projections: action.mapped_layout.is_some(),
         }
     }
 
@@ -1528,6 +1606,10 @@ impl<'v> CommandLineArtifactVisitor<'v> for RunActionVisitor<'v> {
     fn visit_frozen_output(&mut self, artifact: Artifact, tags: Vec<&ArtifactTag>) {
         self.dep_files_visitor.visit_frozen_output(artifact, tags);
     }
+
+    fn expand_transitive_set_projections(&self) -> bool {
+        self.expand_transitive_set_projections
+    }
 }
 
 impl RunAction {
@@ -1569,6 +1651,7 @@ impl Action for RunAction {
 
     fn inputs(&self) -> buck2_error::Result<Cow<'_, [ArtifactGroup]>> {
         let mut artifact_visitor = SimpleCommandLineArtifactVisitor::new();
+        artifact_visitor.expand_transitive_set_projections = self.inner.mapped_layout.is_some();
         self.visit_artifacts(&mut artifact_visitor)?;
         Ok(Cow::Owned(artifact_visitor.inputs.into_iter().collect()))
     }
@@ -1604,12 +1687,16 @@ impl Action for RunAction {
         artifact_path_mapping: &dyn ArtifactPathMapper,
     ) -> buck2_error::Result<BuckMutInsertionMap<String, String>> {
         let values = Self::unpack(self.values())?;
+        let layout = self.inner.mapped_layout.as_deref();
+        let artifact_path_mapping = layout
+            .map(|layout| layout as &dyn ArtifactPathMapper)
+            .unwrap_or(artifact_path_mapping);
         let mut cli_rendered = Vec::<String>::new();
         let mut fmt = CommandLineBuilder::new(&mut cli_rendered, artifact_path_mapping, fs);
         values.exe.add_to_command_line(&mut fmt)?;
         values.args.add_to_command_line(&mut fmt)?;
         let cmd = format!("[{}]", cli_rendered.iter().join(", "));
-        Ok(buck_mut_insertion_map! {
+        let mut attrs = buck_mut_insertion_map! {
             "cmd".to_owned() => cmd,
             "executor_preference".to_owned() => self.inner.executor_preference.to_string(),
             "always_print_stderr".to_owned() => self.inner.always_print_stderr.to_string(),
@@ -1625,7 +1712,17 @@ impl Action for RunAction {
                 Some(x) => x.to_string(),
             },
             "allow_dep_file_cache_upload".to_owned() => self.inner.allow_dep_file_cache_upload.to_string(),
-        })
+        };
+        if let Some(layout) = layout {
+            attrs.insert(
+                "working_directory".to_owned(),
+                layout.working_directory.to_string(),
+            );
+        }
+        if !self.inner.scratch {
+            attrs.insert("scratch".to_owned(), "false".to_owned());
+        }
+        Ok(attrs)
     }
 
     fn error_handler(&self) -> Option<&OwnedFrozen<Value<'static>>> {
@@ -1775,8 +1872,30 @@ impl Action for RunAction {
         };
 
         let allow_cache_upload = allow_cache_upload || force_cache_upload()?;
+        let mapped_outputs = self
+            .inner
+            .mapped_layout
+            .as_ref()
+            .map(|layout| &layout.outputs);
+        // An exit code of zero does not mean every declared output was produced. The action
+        // executor reports that error after this method returns, so do not cache such results.
+        let valid_for_cache = result.was_success()
+            && mapped_outputs.is_none_or(|paths| {
+                result.outputs.len() == paths.len()
+                    && result.outputs.iter().all(|(output, value)| match output {
+                        CommandExecutionOutput::BuildArtifact { path, output_type } => {
+                            paths.contains_key(path)
+                                && match output_type {
+                                    OutputType::FileOrDirectory => true,
+                                    OutputType::Directory => value.is_dir(),
+                                    OutputType::File => !value.is_dir(),
+                                }
+                        }
+                        CommandExecutionOutput::TestPath { .. } => false,
+                    })
+            });
         // If there is a dep file entry AND if dep file cache upload is enabled, upload it
-        if result.was_success()
+        if valid_for_cache
             && !result.was_served_by_remote_dep_file_cache()
             && (allow_cache_upload || supports_remote_dep_files)
         {
@@ -1796,6 +1915,7 @@ impl Action for RunAction {
                         None
                     },
                     allow_cache_upload,
+                    mapped_outputs,
                 )
                 .await?;
 
@@ -1808,7 +1928,7 @@ impl Action for RunAction {
                 buck2_data::UploadResult::NotAttempted
             };
             result.dep_file_key = upload_result.dep_file_cache_upload_key;
-        } else if !result.was_success() {
+        } else if !valid_for_cache {
             result.cache_upload_result = buck2_data::UploadResult::ActionNotSuccessful;
         } else if result.was_served_by_remote_dep_file_cache() {
             result.cache_upload_result = buck2_data::UploadResult::RemoteDepFileCacheHit;
@@ -1843,9 +1963,11 @@ impl Action for RunAction {
             }
         }
 
-        let queued_write =
-            populate_dep_files(ctx, dep_file_bundle, &outputs, was_locally_executed).await?;
-        metadata.dep_file_db_writes_queued = u64::from(queued_write);
+        if valid_for_cache {
+            let queued_write =
+                populate_dep_files(ctx, dep_file_bundle, &outputs, was_locally_executed).await?;
+            metadata.dep_file_db_writes_queued = u64::from(queued_write);
+        }
         metadata.timing.prepare_command = Some(prepare_command);
         metadata.timing.finish_action = Some(Instant::now() - finish_start);
 

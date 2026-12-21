@@ -29,6 +29,7 @@ use buck2_core::execution_types::executor_config::CommandExecutorConfig;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::buck_out_path::BuildArtifactPath;
+use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_data::SchedulingMode;
 use buck2_error::BuckErrorContext;
 use buck2_events::dispatch::EventDispatcher;
@@ -73,6 +74,7 @@ use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_file_watcher::dep_files::HasDepFileCache;
 use buck2_file_watcher::mergebase::GetMergebase;
 use buck2_file_watcher::mergebase::Mergebase;
+use buck2_hash::BuckFixedInsertionMap;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
@@ -885,6 +887,7 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
         re_result: Option<&mut TActionResult2>,
         dep_file_bundle: Option<&mut dyn IntoRemoteDepFile>,
         allow_cache_upload: bool,
+        mapped_outputs: Option<&BuckFixedInsertionMap<BuildArtifactPath, ProjectRelativePathBuf>>,
     ) -> buck2_error::Result<CacheUploadResults> {
         let action = self.target();
         Ok(self
@@ -897,6 +900,7 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
                     mergebase: self.mergebase().0.as_ref(),
                     re_platform: self.re_platform(),
                     allow_cache_upload,
+                    mapped_outputs,
                 },
                 execution_result,
                 re_result,

@@ -19,6 +19,7 @@ use buck2_core::buck2_env;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::project::ProjectRoot;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
+use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_data::ReUploadMetrics;
 use buck2_data::timing::Micros;
 use buck2_directory::directory::directory::Directory;
@@ -29,6 +30,7 @@ use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_directory::directory::fingerprinted_directory::FingerprintedDirectory;
 use buck2_error::BuckErrorContext;
 use buck2_error::conversion::from_any_with_tag;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutSet;
 use buck2_hash::IntentionallyStdHashMap;
 use dupe::Dupe;
@@ -47,6 +49,7 @@ use crate::directory::ActionFingerprintedDirectoryRef;
 use crate::directory::ActionImmutableDirectory;
 use crate::directory::ReDirectorySerializer;
 use crate::execute::blobs::ActionBlobs;
+use crate::execute::request::CommandExecutionPaths;
 use crate::materialize::materializer::ArtifactNotMaterializedReason;
 use crate::materialize::materializer::MaterializationPurpose;
 use crate::materialize::materializer::MaterializeRequest;
@@ -110,6 +113,27 @@ struct FindMissing<'a> {
 }
 
 pub struct Uploader {}
+
+pub(crate) enum UploadDirectory<'a> {
+    Action(&'a CommandExecutionPaths),
+    Project(&'a ProjectRelativePath, &'a ActionImmutableDirectory),
+}
+
+impl<'a> UploadDirectory<'a> {
+    fn directory(&self) -> &'a ActionImmutableDirectory {
+        match self {
+            Self::Action(paths) => paths.input_directory(),
+            Self::Project(_, directory) => directory,
+        }
+    }
+
+    fn source(&self, path: ForwardRelativePathBuf) -> buck2_error::Result<ProjectRelativePathBuf> {
+        match self {
+            Self::Action(paths) => paths.map_input_source(path),
+            Self::Project(dir_path, _) => Ok(dir_path.join(path)),
+        }
+    }
+}
 
 impl Uploader {
     async fn find_missing<'a>(
@@ -186,16 +210,16 @@ impl Uploader {
         })
     }
 
-    pub async fn upload(
+    pub(crate) async fn upload(
         fs: &ProjectRoot,
         client: &RemoteExecutionClient,
         materializer: &dyn Materializer,
-        dir_path: &ProjectRelativePath,
-        input_dir: &ActionImmutableDirectory,
+        directory: UploadDirectory<'_>,
         blobs: &ActionBlobs,
         use_case: RemoteExecutorUseCase,
         identity: Option<&ReActionIdentity<'_>>,
     ) -> buck2_error::Result<UploadStats> {
+        let input_dir = directory.directory();
         let mut start = Instant::now();
         let FindMissing {
             mut upload_blobs,
@@ -247,7 +271,7 @@ impl Uploader {
                         }
                         DirectoryEntry::Leaf(ActionDirectoryMember::File(f)) => {
                             upload_file_paths
-                                .push((dir_path.join(path.get()), f.digest.data().dupe()));
+                                .push((directory.source(path.get())?, f.digest.data().dupe()));
                             upload_file_digests.push(digest.to_re());
                             upload_file_metadata.push(f.dupe());
                         }

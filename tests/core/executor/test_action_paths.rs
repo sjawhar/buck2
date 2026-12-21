@@ -1,0 +1,269 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+use anyhow::Context;
+use buck2_e2e::prelude::*;
+use buck2_e2e::utils::filter_events;
+use buck2_e2e::utils::is_open_source;
+use serde_json::Value;
+
+async fn local_action_digest(buck: &Buck) -> anyhow::Result<String> {
+    let commands = filter_events(
+        buck,
+        &[
+            "Event",
+            "data",
+            "SpanStart",
+            "data",
+            "ExecutorStage",
+            "stage",
+            "Local",
+            "stage",
+            "Execute",
+            "command",
+        ],
+    )
+    .await?;
+    anyhow::ensure!(
+        commands.len() == 1,
+        "Expected one local command: {commands:?}"
+    );
+    Ok(commands[0]["action_digest"]
+        .as_str()
+        .context("Missing digest in the local command event")?
+        .to_owned())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_mapped_paths_local(buck: &Buck) -> anyhow::Result<()> {
+    let build = buck
+        .build(&["//:example", "--local-only", "--no-remote-cache"])
+        .await?;
+    let output = build.build_report()?.output_for_target("//:example")?;
+    assert!(output.ends_with("__example__/result.txt"));
+    assert_eq!(std::fs::read(&output)?, b"first\nsecond\n");
+    let original = local_action_digest(buck).await?;
+    if is_open_source() {
+        // Independently encoded Command and input tree: work/inputs/{first,second},
+        // an empty work/outputs, and no other files, directories or environment variables.
+        assert_eq!(
+            original,
+            "0079b55c5d686556ede1204df6da839067c86814be9bff8b866dbc436e5cc991:143",
+        );
+    }
+    for target in ["//:wrong_mapping", "//:injected_scratch"] {
+        buck.build(&[target, "--local-only", "--no-remote-cache"])
+            .await
+            .expect_failure();
+        assert_ne!(local_action_digest(buck).await?, original);
+    }
+    Ok(())
+}
+
+#[buck_test(meta_only = "remote execution", skip_for_os = ["windows"])]
+async fn test_mapped_paths_remote(buck: &Buck) -> anyhow::Result<()> {
+    let build = buck
+        .build(&[
+            "//:pair",
+            "//:pair[dir]",
+            "--remote-only",
+            "--no-remote-cache",
+        ])
+        .await?;
+    let report = build.build_report()?;
+    let file = report.output_for_target("//:pair")?;
+    let directory = report.output_for_sub_target("//:pair", "dir")?;
+    assert!(file.ends_with("__pair__/a.txt"));
+    assert!(directory.ends_with("__pair__/z-dir"));
+    assert_eq!(std::fs::read(file)?, b"first\n");
+    assert_eq!(std::fs::read(directory.join("data.txt"))?, b"second\n");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_local_mapped_outputs_keep_their_artifact_identity(buck: &Buck) -> anyhow::Result<()> {
+    let build = buck
+        .build(&[
+            "//:pair",
+            "//:pair[dir]",
+            "--local-only",
+            "--no-remote-cache",
+        ])
+        .await?;
+    let report = build.build_report()?;
+    let file = report.output_for_target("//:pair")?;
+    let directory = report.output_for_sub_target("//:pair", "dir")?;
+    assert!(file.ends_with("__pair__/a.txt"));
+    assert!(directory.ends_with("__pair__/z-dir"));
+    assert_eq!(std::fs::read(file)?, b"first\n");
+    assert_eq!(std::fs::read(directory.join("data.txt"))?, b"second\n");
+    buck.build(&[
+        "//:pair_missing_directory[dir]",
+        "--local-only",
+        "--no-remote-cache",
+    ])
+    .await
+    .expect_failure()
+    .assert_stderr_matches("Action failed to produce outputs:.*z-dir");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_mapped_path_only_argument_needs_a_declared_input(buck: &Buck) -> anyhow::Result<()> {
+    buck.aquery(&["//:path_only"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("must also be declared as an input");
+    let build = buck
+        .build(&["//:path_and_contents", "--local-only"])
+        .await?;
+    let output = build
+        .build_report()?
+        .output_for_target("//:path_and_contents")?;
+    assert_eq!(std::fs::read(output)?, b"first\nsecond\n");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_mapped_executable_has_relative_argv0(buck: &Buck) -> anyhow::Result<()> {
+    let build = buck.build(&["//:argv0", "--local-only"]).await?;
+    let output = build.build_report()?.output_for_target("//:argv0")?;
+    assert_eq!(std::fs::read(output)?, b"./bin/shell\n");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_projected_mapped_input_and_relative_to(buck: &Buck) -> anyhow::Result<()> {
+    let build = buck.build(&["//:projected", "--local-only"]).await?;
+    let output = build.build_report()?.output_for_target("//:projected")?;
+    assert_eq!(std::fs::read(output)?, b"first\n");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_mapped_transitive_set_input_requirements(buck: &Buck) -> anyhow::Result<()> {
+    let failure = buck
+        .build(&["//:salted_tset", "--local-only"])
+        .await
+        .expect_failure();
+    failure.assert_stderr_matches("`artifact_paths` cannot be used with `salt_hidden`");
+    let build = buck.build(&["//:tset", "--local-only"]).await?;
+    let output = build.build_report()?.output_for_target("//:tset")?;
+    assert_eq!(std::fs::read(output)?, b"first\nsecond\n");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_concurrent_actions_reuse_mapped_names(buck: &Buck) -> anyhow::Result<()> {
+    let build = buck
+        .build(&[
+            "//:parallel_a",
+            "//:parallel_b",
+            "--local-only",
+            "--no-remote-cache",
+            "--num-threads=2",
+        ])
+        .await?;
+    let report = build.build_report()?;
+    let a = report.output_for_target("//:parallel_a")?;
+    let b = report.output_for_target("//:parallel_b")?;
+    assert_ne!(a, b);
+    assert_eq!(std::fs::read(a)?, b"first\nsecond\n");
+    assert_eq!(std::fs::read(b)?, b"second\nfirst\n");
+
+    let log = buck.log(&["show"]).await?;
+    let mut active = Vec::new();
+    let mut starts = 0;
+    let mut overlapped = false;
+    for line in log.stdout.lines() {
+        let event: Value = serde_json::from_str(line)?;
+        let event = &event["Event"];
+        let data = &event["data"];
+        if !data["SpanStart"]["data"]["ExecutorStage"]["stage"]["Local"]["stage"]["Execute"]
+            .is_null()
+        {
+            active.push(
+                event["span_id"]
+                    .as_u64()
+                    .context("Missing execute span ID")?,
+            );
+            starts += 1;
+            overlapped |= active.len() > 1;
+        } else if !data["SpanEnd"].is_null()
+            && let Some(span_id) = event["span_id"].as_u64()
+        {
+            active.retain(|id| *id != span_id);
+        }
+    }
+    assert_eq!(starts, 2, "Expected two local executions");
+    assert!(active.is_empty(), "Execution intervals must have an end");
+    assert!(overlapped, "Fixture actions did not execute concurrently");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_conflicting_paths_are_rejected(buck: &Buck) -> anyhow::Result<()> {
+    for (case, reason) in [
+        ("absolute", "expected a normalized relative path"),
+        ("escape", "expected a normalized relative path"),
+        ("duplicate", "Duplicate or empty action path"),
+        ("ancestor", "Conflicting action paths"),
+        ("unmapped", "Missing `artifact_paths` entry"),
+        ("duplicate_artifact", "Duplicate `artifact_paths` entry"),
+    ] {
+        let failure = buck
+            .build(&[&format!("//:{case}"), "--local-only"])
+            .await
+            .expect_failure();
+        failure.assert_stderr_matches(reason);
+    }
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_a_missing_mapped_output_is_not_materialized(buck: &Buck) -> anyhow::Result<()> {
+    let failure = buck
+        .build(&["//:missing_output", "--local-only"])
+        .await
+        .expect_failure();
+    failure.assert_stderr_matches("Action failed to produce outputs:.*result.txt");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_default_action_digest_is_unchanged(buck: &Buck) -> anyhow::Result<()> {
+    let target = "//:default_layout";
+    let normal = buck
+        .build(&[target, "--local-only", "--no-remote-cache"])
+        .await?;
+    let output = normal.build_report()?.output_for_target(target)?;
+    assert_eq!(std::fs::read(output)?, b"first\nsecond\n");
+    let original = local_action_digest(buck).await?;
+    if is_open_source() {
+        // Captured with the unmodified binary on this fixture.
+        assert_eq!(
+            original,
+            "fc8099afd469b398925fa952a0f2d6fd50bc4b8c9ef136e551c57032649f7087:144"
+        );
+    }
+    let failure = buck
+        .build(&[
+            target,
+            "--local-only",
+            "--no-remote-cache",
+            "-c",
+            "fixture.disable_scratch=true",
+        ])
+        .await
+        .expect_failure();
+    failure.assert_stderr_matches("Failed to build");
+    assert_ne!(local_action_digest(buck).await?, original);
+    Ok(())
+}

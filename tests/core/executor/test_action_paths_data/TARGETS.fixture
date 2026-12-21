@@ -1,0 +1,40 @@
+load(":defs.bzl", "argv0", "copy", "copy_tset", "normal", "pair", "projected")
+
+copy(name = "example", first = "a.txt", second = "b.txt")
+
+normal(name = "default_layout", first = "a.txt", second = "b.txt")
+
+copy(name = "parallel_a", case = "parallel", first = "a.txt", second = "b.txt")
+
+copy(name = "parallel_b", case = "parallel", first = "b.txt", second = "a.txt")
+
+[
+    copy(name = case, case = case, first = "a.txt", second = "b.txt")
+    for case in [
+        "absolute",
+        "escape",
+        "duplicate",
+        "ancestor",
+        "unmapped",
+        "duplicate_artifact",
+        "missing_output",
+        "wrong_mapping",
+        "injected_scratch",
+    ]
+]
+
+argv0(name = "argv0")
+
+copy_tset(name = "tset", first = "a.txt", second = "b.txt", salted = False)
+
+copy_tset(name = "salted_tset", first = "a.txt", second = "b.txt", salted = True)
+
+pair(name = "pair", first = "a.txt", second = "b.txt")
+
+pair(name = "pair_missing_directory", first = "a.txt", second = "b.txt", missing_directory = True)
+
+copy(name = "path_only", case = "path_only", first = "a.txt", second = "b.txt")
+
+copy(name = "path_and_contents", case = "path_and_contents", first = "a.txt", second = "b.txt")
+
+projected(name = "projected", first = "a.txt", anchor = "b.txt")
