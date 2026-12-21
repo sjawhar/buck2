@@ -1,4 +1,4 @@
-load(":defs.bzl", "argv0", "check_mapped_root", "copy", "copy_tset", "normal", "pair", "projected")
+load(":defs.bzl", "argv0", "check_mapped_root", "copy", "copy_projection", "copy_tset", "normal", "pair", "projected", "projection_validation")
 
 copy(name = "example", first = "a.txt", second = "b.txt")
 
@@ -42,3 +42,41 @@ projected(name = "projected", first = "a.txt", anchor = "b.txt")
 check_mapped_root(name = "private_root", mapped = True)
 
 check_mapped_root(name = "project_root_control", mapped = False)
+
+copy_projection(name = "projection_flat", first = "a.txt", second = "b.txt", shared = False)
+
+copy_projection(name = "projection_shared", first = "a.txt", second = "b.txt", shared = True)
+
+copy_projection(name = "projection_overlap_flat", first = "a.txt", overlap = "flat", second = "b.txt", shared = False)
+
+[
+    copy_projection(name = "projection_" + overlap, first = "a.txt", overlap = overlap, second = "b.txt", shared = True)
+    for overlap in ["diamond", "independent_roots", "explicit"]
+]
+
+[
+    projection_validation(name = "projection_" + case, case = case, first = "a.txt", second = "b.txt")
+    for case in [
+        "absolute",
+        "ancestor",
+        "digest_only",
+        "empty_path",
+        "equal_bytes",
+        "escaping_symlink",
+        "explicit_duplicate",
+        "explicit_duplicate_with_projection",
+        "malformed_artifact",
+        "malformed_node",
+        "malformed_path",
+        "malformed_row",
+        "no_outputs",
+        "output_collision",
+        "parent",
+        "path_and_contents",
+        "path_only",
+        "projected_output",
+        "two_paths",
+        "unmapped_input",
+        "unmapped_output",
+    ]
+]

@@ -218,3 +218,143 @@ def _projected(ctx):
     return [DefaultInfo(default_output = out)]
 
 projected = rule(impl = _projected, attrs = {"anchor": attrs.source(), "first": attrs.source()})
+
+PathSet = transitive_set(json_projections = {"paths": lambda value: value})
+
+def _copy_projection(ctx):
+    first = ctx.attrs.first
+    second = ctx.attrs.second
+    out = ctx.actions.declare_output("result.txt", has_content_based_path = False)
+    output = out.as_output()
+    script = 'test "$1" = inputs/first; test "$2" = outputs/result.txt; test "${BUCK_SCRATCH_PATH+x}" = ""; cat "$1" inputs/second > "$2"'
+    rows = [(first, "inputs/first"), (second, "inputs/second")]
+    if ctx.attrs.overlap:
+        third = ctx.actions.write("third.txt", "third\n", has_content_based_path = False)
+        rows.append((third, "inputs/third"))
+        script = 'test "$(cat inputs/third)" = third; ' + script
+    args = [
+        "/bin/sh",
+        "-ec",
+        script,
+        "copy",
+        cmd_args(first, ignore_artifacts = True),
+        output,
+    ]
+    paths = [(output, "outputs/result.txt")]
+    projections = {}
+    if ctx.attrs.shared:
+        if ctx.attrs.overlap == "diamond":
+            leaf = ctx.actions.tset(PathSet, value = [rows[0]])
+            left = ctx.actions.tset(PathSet, value = [rows[1]], children = [leaf])
+            right = ctx.actions.tset(PathSet, value = [rows[2]], children = [leaf])
+            roots = [ctx.actions.tset(PathSet, children = [left, right])]
+        elif ctx.attrs.overlap == "independent_roots":
+            roots = [
+                ctx.actions.tset(PathSet, value = rows[:2]),
+                ctx.actions.tset(PathSet, value = [rows[0], rows[2]]),
+            ]
+        else:
+            roots = [ctx.actions.tset(PathSet, value = rows)]
+        if ctx.attrs.overlap == "explicit":
+            paths.append((first, "inputs/first"))
+        projections["artifact_path_projections"] = [root.project_as_json("paths") for root in roots]
+    else:
+        args = cmd_args(args, hidden = [artifact for artifact, _ in rows])
+        paths += rows
+    ctx.actions.run(args, artifact_paths = paths, category = "copy_projection", working_directory = "work", **projections)
+    return [DefaultInfo(default_output = out)]
+
+copy_projection = rule(
+    impl = _copy_projection,
+    attrs = {
+        "first": attrs.source(),
+        "overlap": attrs.string(default = ""),
+        "second": attrs.source(),
+        "shared": attrs.bool(),
+    },
+)
+
+def _projection_validation(ctx):
+    case = ctx.attrs.case
+    first = ctx.attrs.first
+    second = ctx.attrs.second
+    rows = [(first, "inputs/first")]
+    if case == "absolute":
+        rows = [(first, "/inputs/first")]
+    elif case == "parent":
+        rows = [(first, "../first")]
+    elif case == "empty_path":
+        rows = [(first, "")]
+    elif case == "malformed_node":
+        rows = "not a row sequence"
+    elif case == "malformed_row":
+        rows = [(first,)]
+    elif case == "malformed_artifact":
+        rows = [("not an artifact", "inputs/first")]
+    elif case == "malformed_path":
+        rows = [(first, 17)]
+    elif case == "equal_bytes":
+        duplicate = ctx.actions.write("distinct-first.txt", "first\n", has_content_based_path = False)
+        rows.append((duplicate, "inputs/first"))
+    elif case == "ancestor":
+        rows.append((second, "inputs/first/child"))
+    elif case == "escaping_symlink":
+        tree = ctx.actions.symlinked_dir("escape-tree", {"link": first}, has_content_based_path = False)
+        rows = [(tree, "inputs/tree")]
+
+    if case == "no_outputs":
+        node = ctx.actions.tset(PathSet, value = rows)
+        ctx.actions.run(
+            ["/bin/true"],
+            artifact_path_projections = [node.project_as_json("paths")],
+            category = "projection_validation",
+            working_directory = "work",
+        )
+        return [DefaultInfo()]
+
+    out = ctx.actions.declare_output("result.txt", has_content_based_path = False)
+    output = out.as_output()
+    args = ["/bin/sh", "-ec", 'printf "ran\\n" > "$1"', "check", output]
+    paths = [(output, "inputs/first" if case == "output_collision" else "result.txt")]
+    if case == "projected_output":
+        rows.append((output, "result.txt"))
+    elif case == "digest_only":
+        args = cmd_args(args, hidden = cmd_args(hidden = second, experimental_salt_hidden = True))
+    elif case in ("path_only", "path_and_contents"):
+        generated = ctx.actions.write("generated.txt", "first\n", has_content_based_path = True)
+        args = [
+            "/bin/sh",
+            "-ec",
+            'test "$1" = inputs/generated; cat "$1" > "$2"',
+            "check",
+            cmd_args(generated, ignore_artifacts = True),
+            output,
+        ]
+        if case == "path_and_contents":
+            rows.append((generated, "inputs/generated"))
+    elif case == "unmapped_input":
+        args.append(second)
+    elif case in ("explicit_duplicate", "explicit_duplicate_with_projection"):
+        paths += [(first, "inputs/first"), (first, "inputs/first")]
+
+    node = ctx.actions.tset(PathSet, value = rows)
+    roots = [node]
+    if case == "two_paths":
+        roots.append(ctx.actions.tset(PathSet, value = [(first, "inputs/other")]))
+    kwargs = {"artifact_path_projections": tuple([root.project_as_json("paths") for root in roots])}
+    if case == "explicit_duplicate":
+        kwargs = {}
+        args = cmd_args(args, hidden = first)
+    if case != "unmapped_output":
+        kwargs["artifact_paths"] = paths
+    ctx.actions.run(args, category = "projection_validation", working_directory = "work", **kwargs)
+    return [DefaultInfo(default_output = out)]
+
+projection_validation = rule(
+    impl = _projection_validation,
+    attrs = {
+        "case": attrs.string(),
+        "first": attrs.source(),
+        "second": attrs.source(),
+    },
+)

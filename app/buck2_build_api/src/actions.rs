@@ -74,6 +74,7 @@ use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_hash::buck_mut_insertion_map;
+use buck2_hash::index_map::Iter;
 use buck2_http::HttpClient;
 use derivative::Derivative;
 use derive_more::Display;
@@ -316,6 +317,11 @@ pub trait ActionExecutionCtx: Send + Sync {
     /// Get the value of an Artifact. This Artifact _must_ have been declared
     /// as an input to the associated action or a panic will be raised.
     fn artifact_values(&self, input: &ArtifactGroup) -> &ArtifactGroupValues;
+
+    /// Borrow the staged inputs in declaration order.
+    fn staged_inputs(&self) -> Iter<'_, ArtifactGroup, ArtifactGroupValues>;
+
+    fn has_staged_input(&self, input: &ArtifactGroup) -> bool;
 
     /// Content-based path hashes of the action's inputs, restricted to the groups in
     /// `filter` when given.

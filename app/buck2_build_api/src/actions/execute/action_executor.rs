@@ -80,6 +80,7 @@ use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_hash::buck_mut_insertion_map;
+use buck2_hash::index_map::Iter;
 use buck2_http::HttpClient;
 use buck2_util::strong_hasher::Blake3StrongHasher;
 use derive_more::Display;
@@ -624,6 +625,14 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
 
     fn artifact_values(&self, artifact: &ArtifactGroup) -> &ArtifactGroupValues {
         self.inputs.get(artifact).unwrap_or_else(|| panic!("Internal error: action {} tried to grab the artifact {} even though it was not an input.", self.action.owner(), artifact))
+    }
+
+    fn staged_inputs(&self) -> Iter<'_, ArtifactGroup, ArtifactGroupValues> {
+        self.inputs.iter()
+    }
+
+    fn has_staged_input(&self, input: &ArtifactGroup) -> bool {
+        self.inputs.contains_key(input)
     }
 
     fn artifact_path_mapping(

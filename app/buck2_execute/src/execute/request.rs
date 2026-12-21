@@ -59,6 +59,7 @@ mod mapped;
 pub use mapped::MappedCommandInput;
 use mapped::MappedCommandLayout;
 pub use mapped::validate_mapped_entry;
+pub use mapped::validate_mapped_paths;
 
 /// What protobuf messages can be stored in the action metadata blobs.
 pub trait ActionMetadataBlobMessage: Message {}

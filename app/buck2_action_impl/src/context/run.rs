@@ -15,6 +15,7 @@ use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_artifact::artifact::artifact_type::ArtifactErrors;
 use buck2_artifact::artifact::artifact_type::OutputArtifact;
 use buck2_build_api::actions::ActionName;
+use buck2_build_api::actions::impls::json::visit_json_artifacts;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_output_artifact::StarlarkOutputArtifactView;
 use buck2_build_api::interpreter::rule_defs::artifact_tagging::ArtifactTag;
@@ -31,6 +32,7 @@ use buck2_build_api::interpreter::rule_defs::command_executor_config::parse_meta
 use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::run_info::RunInfo;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::worker_run_info::WorkerRunInfo;
+use buck2_build_api::interpreter::rule_defs::transitive_set::TransitiveSetJsonProjection;
 use buck2_core::category::Category;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::execution_types::executor_config::ReGangWorker;
@@ -244,18 +246,24 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
     ///   whole, not as projections. Buck2 still publishes outputs at their normal artifact paths.
     ///   A symlink inside a mapped directory must be relative, stay inside that directory,
     ///   and use `..` only before any named component. A standalone symlink cannot be mapped.
-    /// * `working_directory`: only with `artifact_paths`. A normalized path relative to
-    ///   the action's execution root. The empty string (the default) means that root.
+    /// * `artifact_path_projections`: optional list or tuple of `project_as_json` projections.
+    ///   Each node projects a sequence of `(bound input artifact, path)` pairs, with the same
+    ///   path rules as `artifact_paths`. These pairs declare the inputs as well as their paths.
+    ///   Identical projected bindings coalesce with one another and with explicit input
+    ///   bindings. Outputs still use `artifact_paths`.
+    /// * `working_directory`: only with `artifact_paths` or `artifact_path_projections`.
+    ///   A normalized path relative to the action's execution root. The empty string (the
+    ///   default) means that root.
     /// * `scratch`: whether Buck2 creates a scratch directory and sets `BUCK_SCRATCH_PATH`.
-    ///   Defaults to `False` with `artifact_paths` and `True` otherwise. With scratch enabled,
+    ///   Defaults to `False` for mapped actions and `True` otherwise. With scratch enabled,
     ///   `BUCK_SCRATCH_PATH` is relative to the working directory, and local execution also
     ///   uses the directory as `TMPDIR`. Mapped actions cannot enable scratch.
     ///
-    /// Without `artifact_paths`, commands run from the project root. With `artifact_paths`,
-    /// artifact references in arguments, `exe`, and `env` render using the mapped paths;
-    /// literal strings and paths stored inside files are not rewritten. An artifact used
-    /// in `relative_to` or with `ignore_artifacts` must also be an input or output of the
-    /// action, for example by including it in `hidden`.
+    /// Without a path mapping, commands run from the project root. In a mapped action, artifact
+    /// references in arguments, `exe`, and `env` render using the mapped paths; literal strings
+    /// and paths stored inside files are not rewritten. An artifact used in `relative_to` or
+    /// with `ignore_artifacts` must also be an input or output of the action, for example through
+    /// a projection binding or by including it in `hidden`.
     ///
     /// As they execute, actions have exclusive access to their output directory.
     ///
@@ -352,19 +360,25 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             StarlarkExecutionGroupView<'v>,
         >,
         #[starlark(require = named, default = NoneType)] artifact_paths: NoneOr<ArtifactPaths<'v>>,
+        #[starlark(require = named, default = NoneType)] artifact_path_projections: NoneOr<
+            ValueOf<'v, StarlarkListOrTuple<'v, TransitiveSetJsonProjection<'v>>>,
+        >,
         #[starlark(require = named, default = NoneType)] working_directory: NoneOr<&str>,
         #[starlark(require = named, default = NoneType)] scratch: NoneOr<bool>,
     ) -> starlark::Result<NoneType> {
         let exec_group = action_execution_group(exec_group)?;
         let artifact_paths = artifact_paths.into_option();
+        let artifact_path_projections = artifact_path_projections.into_option();
+        let projected = artifact_path_projections.is_some();
+        let mapped = artifact_paths.is_some() || projected;
         let working_directory = working_directory.into_option();
-        let scratch = scratch.into_option().unwrap_or(artifact_paths.is_none());
-        if artifact_paths.is_none() && working_directory.is_some() {
+        let scratch = scratch.into_option().unwrap_or(!mapped);
+        if !mapped && working_directory.is_some() {
             return Err(
                 buck2_error::Error::from(MappedRunError::WorkingDirectoryRequiresMapping).into(),
             );
         }
-        if artifact_paths.is_some() {
+        if mapped {
             for (used, option) in [
                 (scratch, "scratch = True"),
                 (no_outputs_cleanup, "no_outputs_cleanup"),
@@ -401,6 +415,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         struct RunCommandArtifactVisitor<'v> {
             inner: SimpleCommandLineArtifactVisitor<'v>,
             mapped: bool,
+            projected: bool,
             tagged_outputs: BuckMutMap<ArtifactTag, Vec<OutputArtifact<'v>>>,
             depth: u64,
             dep_file_artifact_tags: Option<BuckMutInsertionSet<&'v ArtifactTag>>,
@@ -413,6 +428,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             fn new(
                 dep_files: ValueOf<'v, StarlarkDict<'v, StarlarkStr, ArtifactTag>>,
                 mapped: bool,
+                projected: bool,
             ) -> buck2_error::Result<Self> {
                 // Without dep files no input is looked up in the set, which is most actions.
                 let dep_file_artifact_tags = if dep_files.dict().is_empty() {
@@ -428,6 +444,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
                 Ok(Self {
                     inner: SimpleCommandLineArtifactVisitor::new(),
                     mapped,
+                    projected,
                     tagged_outputs: BuckMutMap::default(),
                     depth: 0,
                     dep_file_artifact_tags,
@@ -450,7 +467,9 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
                     Requires::Contents => {}
                     Requires::Path if hidden => return,
                     Requires::Path if self.mapped => {
-                        self.mapped_path_only_inputs.insert(input);
+                        if !self.projected {
+                            self.mapped_path_only_inputs.insert(input);
+                        }
                         return;
                     }
                     Requires::Path => {}
@@ -515,8 +534,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
 
         let executor_preference = new_executor_preference(local_only, prefer_local, prefer_remote)?;
 
-        let mut artifact_visitor =
-            RunCommandArtifactVisitor::new(dep_files, artifact_paths.is_some())?;
+        let mut artifact_visitor = RunCommandArtifactVisitor::new(dep_files, mapped, projected)?;
 
         let starlark_args = StarlarkCmdArgs::try_from_value_typed(arguments)?;
         starlark_args.visit_artifacts(&mut artifact_visitor)?;
@@ -580,7 +598,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         if let Some(frozen) = artifacts.frozen_outputs.pop() {
             return Err(buck2_error::Error::from(ArtifactErrors::DuplicateBind(frozen)).into());
         }
-        let mapped_layout = if let Some(paths) = artifact_paths {
+        let mapped_layout = if mapped {
             if starlark_worker.is_some() {
                 return Err(buck2_error::Error::from(MappedRunError::Unsupported(
                     "persistent workers",
@@ -592,21 +610,41 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
                     buck2_error::Error::from(MappedRunError::Unsupported("salt_hidden")).into(),
                 );
             }
-            for input in mapped_path_only_inputs {
-                if !artifacts.inputs.contains(&input) {
-                    return Err(
-                        buck2_error::Error::from(MappedRunError::MappedPathOnlyInput(input)).into(),
-                    );
+            if !projected {
+                for input in mapped_path_only_inputs {
+                    if !artifacts.inputs.contains(&input) {
+                        return Err(
+                            buck2_error::Error::from(MappedRunError::MappedPathOnlyInput(input))
+                                .into(),
+                        );
+                    }
                 }
             }
             Some(Box::new(MappedRunLayout::new(
-                paths,
+                artifact_paths,
                 working_directory.unwrap_or_default(),
                 &artifacts,
+                projected,
             )?))
         } else {
             None
         };
+        // Snapshot the caller's sequence, retaining only its roots, not their mapped rows.
+        let expected_eligible_for_dedupe = expect_eligible_for_dedupe.into_option();
+        let artifact_path_projections = artifact_path_projections
+            .map(|roots| {
+                roots
+                    .iter()
+                    .map(|root| {
+                        let root = root?.get();
+                        if expected_eligible_for_dedupe == Some(true) {
+                            visit_json_artifacts(root.to_value(), &mut artifacts)?;
+                        }
+                        Ok(root)
+                    })
+                    .collect::<starlark::Result<MiniBoxSlice<_>>>()
+            })
+            .transpose()?;
 
         let mut dep_file_labels: BuckMutInsertionMap<ArtifactTag, Arc<str>> =
             BuckMutInsertionMap::new();
@@ -707,6 +745,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             exe: heap.alloc_representation(starlark_exe),
             args: heap.alloc_representation(starlark_args),
             dep_file_fingerprints: MiniBoxSlice::from(dep_file_fingerprints),
+            artifact_path_projections,
             env,
             worker: starlark_worker,
             identifier: identifier.into_option(),
@@ -784,12 +823,11 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             re_gang_workers,
             remote_execution_custom_image: re_custom_image,
             meta_internal_extra_params: extra_params,
-            expected_eligible_for_dedupe: expect_eligible_for_dedupe.into_option(),
+            expected_eligible_for_dedupe,
             timeout,
         };
 
-        let expect_eligible_for_dedupe = expect_eligible_for_dedupe.into_option().unwrap_or(false);
-        if expect_eligible_for_dedupe {
+        if expected_eligible_for_dedupe == Some(true) {
             let deferred_holder_key = &this.state()?.analysis_value_storage.self_key;
             let target_platform = if let BaseDeferredKey::TargetLabel(configured_label) =
                 deferred_holder_key.owner()

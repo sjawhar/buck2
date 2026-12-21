@@ -57,7 +57,12 @@ impl CommandExecutionPaths {
         digest_config: DigestConfig,
         interner: Option<&DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>>,
     ) -> buck2_error::Result<Self> {
-        validate_paths(&inputs, &outputs)?;
+        validate_mapped_paths(
+            inputs
+                .iter()
+                .map(|input| &*input.path)
+                .chain(outputs.iter().map(|(_, path)| &**path)),
+        )?;
 
         let mut builder = ActionDirectoryBuilder::empty_non_exhaustive();
         for input in &inputs {
@@ -162,16 +167,12 @@ impl CommandExecutionPaths {
     }
 }
 
-fn validate_paths(
-    inputs: &[MappedCommandInput],
-    outputs: &[(CommandExecutionOutput, ProjectRelativePathBuf)],
+/// Reject empty, duplicate, and overlapping mapped paths without inspecting artifacts.
+pub fn validate_mapped_paths<'a>(
+    paths: impl Iterator<Item = &'a ProjectRelativePath>,
 ) -> buck2_error::Result<()> {
-    let paths = inputs
-        .iter()
-        .map(|input| &*input.path)
-        .chain(outputs.iter().map(|(_, path)| &**path));
     let mut occupied =
-        BuckMutSet::with_capacity_and_hasher(inputs.len() + outputs.len(), Default::default());
+        BuckMutSet::with_capacity_and_hasher(paths.size_hint().0, Default::default());
     for path in paths {
         if path.is_empty() || !occupied.insert(path) {
             return Err(buck2_error!(

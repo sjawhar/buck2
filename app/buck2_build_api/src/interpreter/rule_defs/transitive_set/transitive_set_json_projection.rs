@@ -13,6 +13,8 @@ use std::fmt::Display;
 use std::iter;
 
 use allocative::Allocative;
+use buck2_error::BuckErrorOptionContext;
+use buck2_hash::BuckMutSet;
 use display_container::display_pair;
 use display_container::fmt_container;
 use display_container::iter_display_chain;
@@ -107,6 +109,39 @@ impl<'v> TransitiveSetJsonProjection<'v> {
     pub fn collect_values(&self) -> buck2_error::Result<Vec<Value<'v>>> {
         let set = self.transitive_set.as_ref();
         set.collect_projection_values(self.ordering, self.projection)
+    }
+
+    /// Visits the union of the roots' projected node values, without regard to traversal order.
+    /// A node reached from several roots is visited once for each distinct projection index.
+    pub fn visit_unique_values(
+        roots: &[ValueTyped<'v, Self>],
+        mut visit: impl FnMut(Value<'v>) -> buck2_error::Result<()>,
+    ) -> buck2_error::Result<()> {
+        let mut seen = BuckMutSet::default();
+        let mut stack = Vec::new();
+        for root in roots {
+            let root = root.as_ref();
+            let projection = root.projection;
+            let set = root.transitive_set.as_ref();
+            if !seen.insert((set.key(), projection)) {
+                continue;
+            }
+            set.prefetch_children()?;
+            stack.push(set);
+            while let Some(set) = stack.pop() {
+                if let Some(value) = set.get_projection_value(projection)? {
+                    visit(value)?;
+                }
+                for &child in set.children.read()?.iter().rev() {
+                    let child = TransitiveSet::from_value(child)
+                        .internal_error("Invalid transitive-set child")?;
+                    if seen.insert((child.key(), projection)) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

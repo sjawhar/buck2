@@ -35,6 +35,7 @@ use buck2_build_api::actions::execute::action_executor::ActionOutputs;
 use buck2_build_api::actions::impls::expanded_command_line::ExpandedCommandLine;
 use buck2_build_api::actions::impls::expanded_command_line::ExpandedCommandLineDigest;
 use buck2_build_api::actions::impls::expanded_command_line::ExpandedCommandLineFingerprinter;
+use buck2_build_api::actions::impls::json::visit_json_artifacts;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_api::artifact_groups::ArtifactGroupValues;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact::StarlarkArtifact;
@@ -56,6 +57,7 @@ use buck2_build_api::interpreter::rule_defs::cmd_args::StarlarkCmdArgs;
 use buck2_build_api::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 use buck2_build_api::interpreter::rule_defs::cmd_args::path_format;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::worker_info::WorkerInfo;
+use buck2_build_api::interpreter::rule_defs::transitive_set::TransitiveSetJsonProjection;
 use buck2_build_signals::env::WaitingCategory;
 use buck2_build_signals::env::WaitingData;
 use buck2_common::io::trace::TracingIoProvider;
@@ -157,6 +159,8 @@ use crate::actions::impls::run::dep_files::make_dep_file_bundle;
 use crate::actions::impls::run::dep_files::populate_dep_files;
 use crate::actions::impls::run::mapped_layout::MappedRunError;
 use crate::actions::impls::run::mapped_layout::MappedRunLayout;
+use crate::actions::impls::run::mapped_layout::ProjectedRunInputs;
+use crate::actions::impls::run::mapped_layout::ResolvedMappedRunLayout;
 use crate::actions::impls::run::metadata::metadata_content;
 use crate::context::run::RunActionError;
 
@@ -355,6 +359,8 @@ pub(crate) struct StarlarkRunActionValues<'v> {
     pub(crate) exe: ValueTyped<'v, StarlarkCmdArgs<'v>>,
     pub(crate) args: ValueTyped<'v, StarlarkCmdArgs<'v>>,
     pub(crate) dep_file_fingerprints: MiniBoxSlice<ValueTyped<'v, StarlarkDepFileFingerprint<'v>>>,
+    pub(crate) artifact_path_projections:
+        Option<MiniBoxSlice<ValueTyped<'v, TransitiveSetJsonProjection<'v>>>>,
     pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) identifier: Option<StringValue<'v>>,
@@ -374,6 +380,8 @@ pub(crate) struct FrozenStarlarkRunActionValues<'v> {
     pub(crate) exe: ValueTyped<'v, FrozenStarlarkCmdArgs<'v>>,
     pub(crate) args: ValueTyped<'v, FrozenStarlarkCmdArgs<'v>>,
     pub(crate) dep_file_fingerprints: MiniBoxSlice<ValueTyped<'v, StarlarkDepFileFingerprint<'v>>>,
+    pub(crate) artifact_path_projections:
+        Option<MiniBoxSlice<ValueTyped<'v, TransitiveSetJsonProjection<'v>>>>,
     pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) identifier: Option<StringValue<'v>>,
@@ -409,6 +417,7 @@ impl<'v> Freeze<'v> for StarlarkRunActionValues<'v> {
             exe,
             args,
             dep_file_fingerprints,
+            artifact_path_projections,
             env,
             worker,
             identifier,
@@ -419,6 +428,7 @@ impl<'v> Freeze<'v> for StarlarkRunActionValues<'v> {
             exe: Freeze::freeze(exe, freezer)?,
             args: Freeze::freeze(args, freezer)?,
             dep_file_fingerprints: Freeze::freeze(dep_file_fingerprints, freezer)?,
+            artifact_path_projections: Freeze::freeze(artifact_path_projections, freezer)?,
             env: Freeze::freeze(env, freezer)?,
             worker: Freeze::freeze(worker, freezer)?,
             identifier: identifier.map(|i| i.freeze(freezer)).transpose()?,
@@ -582,6 +592,34 @@ impl RunAction {
         }
         for (_, v) in values.env.iter() {
             v.visit_artifacts(artifact_visitor)?;
+        }
+        Ok(())
+    }
+
+    fn projected_run_inputs(
+        &self,
+        collect_contents: bool,
+    ) -> buck2_error::Result<ProjectedRunInputs> {
+        let mut inputs = ProjectedRunInputs::new(collect_contents);
+        // Mapped actions disallow workers and dep-file fingerprints.
+        let values = self.values();
+        values.args.as_ref().visit_artifacts(&mut inputs)?;
+        values.exe.as_ref().visit_artifacts(&mut inputs)?;
+        for entry in values.env.iter() {
+            entry?.1.get().visit_artifacts(&mut inputs)?;
+        }
+        if inputs.has_digest {
+            return Err(MappedRunError::Unsupported("salt_hidden").into());
+        }
+        Ok(inputs)
+    }
+
+    fn visit_path_projections<'v>(
+        roots: &[ValueTyped<'v, TransitiveSetJsonProjection<'v>>],
+        visitor: &mut ProjectedRunInputs,
+    ) -> buck2_error::Result<()> {
+        for root in roots {
+            visit_json_artifacts(root.to_value(), visitor)?;
         }
         Ok(())
     }
@@ -873,8 +911,9 @@ impl RunAction {
     fn expand_mapped_command_line<'v>(
         &'v self,
         ctx: &dyn ActionExecutionCtx,
-        visitor: &mut RunActionVisitor<'v>,
-        layout: &MappedRunLayout,
+        mut visitor: Option<&mut RunActionVisitor<'v>>,
+        declared_layout: &MappedRunLayout,
+        layout: &ResolvedMappedRunLayout<'_, '_>,
     ) -> buck2_error::Result<(
         ExpandedCommandLine,
         ExpandedCommandLineDigestForDepFiles,
@@ -883,12 +922,16 @@ impl RunAction {
         let fs = ctx.executor_fs();
         let values = Self::unpack(self.values())?;
         let mut exe = Vec::new();
-        values.exe.visit_artifacts(visitor)?;
+        if let Some(visitor) = visitor.as_deref_mut() {
+            values.exe.visit_artifacts(visitor)?;
+        }
         values
             .exe
             .add_to_command_line(&mut CommandLineBuilder::new(&mut exe, layout, &fs))?;
         let mut args = Vec::new();
-        values.args.visit_artifacts(visitor)?;
+        if let Some(visitor) = visitor.as_deref_mut() {
+            values.args.visit_artifacts(visitor)?;
+        }
         values
             .args
             .add_to_command_line(&mut CommandLineBuilder::new(&mut args, layout, &fs))?;
@@ -896,26 +939,28 @@ impl RunAction {
             .env
             .into_iter()
             .map(|(key, value)| {
-                value.visit_artifacts(visitor)?;
+                if let Some(visitor) = visitor.as_deref_mut() {
+                    value.visit_artifacts(visitor)?;
+                }
                 let sink = render_env_argument(value, layout, &fs)?;
                 Ok((key.to_owned(), sink.finalize()?))
             })
             .collect::<buck2_error::Result<BuckFixedSortedMap<_, _>>>()?;
 
-        if !visitor.digest_inputs.is_empty() {
+        if visitor.is_some_and(|visitor| !visitor.digest_inputs.is_empty()) {
             return Err(MappedRunError::Unsupported("salt_hidden").into());
         }
 
         let mut digest = ExpandedCommandLineFingerprinter::new();
         digest.push_bytes(b"buck2.run.mapped.v1");
-        digest.push_bytes(layout.working_directory.as_str().as_bytes());
+        digest.push_bytes(declared_layout.working_directory.as_str().as_bytes());
         digest.push_count();
         let outputs = self.outputs.as_slice();
         let mut fingerprinted_outputs = Vec::with_capacity(outputs.len());
         // The local reuse key needs the output mapping even for outputs absent from argv.
         for output in outputs {
             let path = output.get_path();
-            let mapped = layout
+            let mapped = declared_layout
                 .outputs
                 .get(path)
                 .internal_error("Missing mapped output after registration")?;
@@ -992,11 +1037,36 @@ impl RunAction {
     )> {
         let mut extra_env = Vec::new();
         let mut shared_content_based_paths = Vec::new();
-        let layout = self.inner.mapped_layout.as_deref();
-        let (expanded, digest, worker, salt, paths) = if let Some(layout) = layout {
-            let (expanded, digest, outputs) =
-                self.expand_mapped_command_line(ctx, visitor, layout)?;
-            let paths = layout.execution_paths(ctx, visitor.inputs(), outputs)?;
+        let (expanded, digest, worker, salt, paths) = if let Some(declared_layout) =
+            self.inner.mapped_layout.as_deref()
+        {
+            let roots = self.values().artifact_path_projections.as_deref();
+            let layout = declared_layout.resolve(roots)?;
+            let (expanded, digest, outputs, inputs) = if roots.is_some() {
+                let declarations = self.projected_run_inputs(false)?;
+                let inputs = layout.execution_inputs(
+                    ctx,
+                    ctx.staged_inputs().map(|(_, values)| values),
+                    Some(&declarations),
+                )?;
+                let (expanded, digest, outputs) =
+                    self.expand_mapped_command_line(ctx, None, declared_layout, &layout)?;
+                (expanded, digest, outputs, inputs)
+            } else {
+                let (expanded, digest, outputs) = self.expand_mapped_command_line(
+                    ctx,
+                    Some(&mut *visitor),
+                    declared_layout,
+                    &layout,
+                )?;
+                let inputs = layout.execution_inputs(
+                    ctx,
+                    visitor.inputs().map(|group| ctx.artifact_values(group)),
+                    None,
+                )?;
+                (expanded, digest, outputs, inputs)
+            };
+            let paths = layout.execution_paths(ctx, inputs, outputs)?;
             (expanded, digest, None, None, paths)
         } else {
             let (expanded, digest, worker, salt) =
@@ -1682,6 +1752,11 @@ impl Action for RunAction {
     }
 
     fn inputs(&self) -> buck2_error::Result<Cow<'_, [ArtifactGroup]>> {
+        if let Some(roots) = self.values().artifact_path_projections.as_deref() {
+            let mut inputs = self.projected_run_inputs(true)?;
+            Self::visit_path_projections(roots, &mut inputs)?;
+            return Ok(Cow::Owned(inputs.contents.into_iter().collect()));
+        }
         let mut artifact_visitor = SimpleCommandLineArtifactVisitor::new();
         artifact_visitor.expand_transitive_set_projections = self.inner.mapped_layout.is_some();
         self.visit_artifacts(&mut artifact_visitor)?;
@@ -1719,14 +1794,30 @@ impl Action for RunAction {
         artifact_path_mapping: &dyn ArtifactPathMapper,
     ) -> buck2_error::Result<BuckMutInsertionMap<String, String>> {
         let values = Self::unpack(self.values())?;
-        let layout = self.inner.mapped_layout.as_deref();
+        let declared_layout = self.inner.mapped_layout.as_deref();
+        let roots = self.values().artifact_path_projections.as_deref();
+        let mut layout = declared_layout
+            .map(|layout| layout.resolve(roots))
+            .transpose()?;
+        if roots.is_some() {
+            layout
+                .as_mut()
+                .internal_error("Missing projected layout after registration")?
+                .validate_query(&self.projected_run_inputs(true)?)?;
+        }
         let artifact_path_mapping = layout
+            .as_ref()
             .map(|layout| layout as &dyn ArtifactPathMapper)
             .unwrap_or(artifact_path_mapping);
         let mut cli_rendered = Vec::<String>::new();
         let mut fmt = CommandLineBuilder::new(&mut cli_rendered, artifact_path_mapping, fs);
         values.exe.add_to_command_line(&mut fmt)?;
         values.args.add_to_command_line(&mut fmt)?;
+        if roots.is_some() {
+            for (_, value) in values.env {
+                render_env_argument(value, artifact_path_mapping, fs)?.finalize()?;
+            }
+        }
         let cmd = format!("[{}]", cli_rendered.iter().join(", "));
         let mut attrs = buck_mut_insertion_map! {
             "cmd".to_owned() => cmd,
@@ -1745,7 +1836,7 @@ impl Action for RunAction {
             },
             "allow_dep_file_cache_upload".to_owned() => self.inner.allow_dep_file_cache_upload.to_string(),
         };
-        if let Some(layout) = layout {
+        if let Some(layout) = declared_layout {
             attrs.insert(
                 "working_directory".to_owned(),
                 layout.working_directory.to_string(),

@@ -18,10 +18,16 @@ use buck2_build_api::actions::ActionExecutionCtx;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_api::artifact_groups::ArtifactGroupValues;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::ArtifactOrOutputArtifact;
+use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_output_artifact::StarlarkOutputArtifactView;
+use buck2_build_api::interpreter::rule_defs::artifact_tagging::ArtifactTag;
 use buck2_build_api::interpreter::rule_defs::cmd_args::ArtifactPathMapper;
+use buck2_build_api::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
+use buck2_build_api::interpreter::rule_defs::cmd_args::InputProperties;
 use buck2_build_api::interpreter::rule_defs::cmd_args::MappedArtifactPathResolver;
+use buck2_build_api::interpreter::rule_defs::cmd_args::Requires;
 use buck2_build_api::interpreter::rule_defs::cmd_args::SimpleCommandLineArtifactVisitor;
+use buck2_build_api::interpreter::rule_defs::transitive_set::TransitiveSetJsonProjection;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_core::fs::buck_out_path::BuildArtifactPath;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
@@ -30,13 +36,16 @@ use buck2_error::BuckErrorOptionContext;
 use buck2_execute::execute::request::CommandExecutionOutput;
 use buck2_execute::execute::request::CommandExecutionPaths;
 use buck2_execute::execute::request::MappedCommandInput;
+use buck2_execute::execute::request::validate_mapped_paths;
 use buck2_hash::BuckFixedInsertionMap;
 use buck2_hash::BuckMutInsertionMap;
+use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::index_map::Entry;
 use dupe::Dupe;
 use pagable::Pagable;
 use starlark::values::UnpackValue;
 use starlark::values::ValueOf;
+use starlark::values::ValueTyped;
 use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::string::StarlarkStr;
 
@@ -63,10 +72,22 @@ pub(crate) enum MappedRunError {
     },
     #[error("`artifact_paths` requires a nonempty path for each artifact")]
     EmptyArtifactPath,
+    #[error("`artifact_path_projections` requires a nonempty path for each artifact")]
+    EmptyProjectedPath,
+    #[error(
+        "Expected artifact_path_projections node to contain (bound input artifact, path) pairs"
+    )]
+    InvalidProjectionRows,
     #[error("`artifact_paths` cannot be used with `{0}`")]
     Unsupported(&'static str),
     #[error("Duplicate `artifact_paths` entry for artifact `{0}`")]
     DuplicateArtifact(String),
+    #[error("Conflicting mapped paths for artifact `{artifact}`: `{first}` and `{second}`")]
+    ConflictingArtifactPaths {
+        artifact: String,
+        first: ProjectRelativePathBuf,
+        second: ProjectRelativePathBuf,
+    },
     #[error("`artifact_paths` entry for `{0}` must name an output of this action")]
     NotAnOutput(String),
     #[error(
@@ -92,15 +113,20 @@ pub(crate) struct MappedRunLayout {
 
 impl MappedRunLayout {
     pub(crate) fn new<'v>(
-        artifact_paths: ArtifactPaths<'v>,
+        artifact_paths: Option<ArtifactPaths<'v>>,
         working_directory: &str,
         artifacts: &SimpleCommandLineArtifactVisitor<'v>,
+        projected: bool,
     ) -> buck2_error::Result<Self> {
         let working_directory = parse_path("working_directory", working_directory)?;
-        let mut inputs = BuckMutInsertionMap::with_capacity(artifacts.inputs.len());
+        let mut inputs =
+            BuckMutInsertionMap::with_capacity(if projected { 0 } else { artifacts.inputs.len() });
         let mut outputs = BuckMutInsertionMap::with_capacity(artifacts.declared_outputs.len());
 
-        for entry in artifact_paths.try_items::<(ArtifactOrOutputArtifact<'v>, &str)>() {
+        for entry in artifact_paths
+            .into_iter()
+            .flat_map(|paths| paths.try_items::<(ArtifactOrOutputArtifact<'v>, &str)>())
+        {
             let (artifact, path) = entry?;
             if path.is_empty() {
                 return Err(MappedRunError::EmptyArtifactPath.into());
@@ -138,26 +164,31 @@ impl MappedRunLayout {
             }
         }
 
-        let mut all_inputs_known = true;
-        for group in &artifacts.inputs {
-            match group {
-                ArtifactGroup::Artifact(artifact) => {
-                    if !inputs.contains_key(artifact) {
-                        return Err(MappedRunError::MissingArtifact(artifact.to_string()).into());
+        // Projected bindings declare inputs themselves. Only preparation can check the union.
+        if !projected {
+            let mut all_inputs_known = true;
+            for group in &artifacts.inputs {
+                match group {
+                    ArtifactGroup::Artifact(artifact) => {
+                        if !inputs.contains_key(artifact) {
+                            return Err(
+                                MappedRunError::MissingArtifact(artifact.to_string()).into()
+                            );
+                        }
+                    }
+                    ArtifactGroup::TransitiveSetProjection(_) | ArtifactGroup::Promise(_) => {
+                        all_inputs_known = false;
                     }
                 }
-                ArtifactGroup::TransitiveSetProjection(_) | ArtifactGroup::Promise(_) => {
-                    all_inputs_known = false;
-                }
             }
-        }
-        if all_inputs_known && inputs.len() != artifacts.inputs.len() {
-            for artifact in inputs.keys() {
-                if !artifacts
-                    .inputs
-                    .contains(&ArtifactGroup::Artifact(artifact.dupe()))
-                {
-                    return Err(MappedRunError::UnreferencedInput(artifact.to_string()).into());
+            if all_inputs_known && inputs.len() != artifacts.inputs.len() {
+                for artifact in inputs.keys() {
+                    if !artifacts
+                        .inputs
+                        .contains(&ArtifactGroup::Artifact(artifact.dupe()))
+                    {
+                        return Err(MappedRunError::UnreferencedInput(artifact.to_string()).into());
+                    }
                 }
             }
         }
@@ -173,21 +204,264 @@ impl MappedRunLayout {
         })
     }
 
-    pub(crate) fn execution_paths<'a>(
+    pub(crate) fn resolve<'a, 'v>(
+        &'a self,
+        roots: Option<&[ValueTyped<'v, TransitiveSetJsonProjection<'v>>]>,
+    ) -> buck2_error::Result<ResolvedMappedRunLayout<'a, 'v>> {
+        let projected = roots
+            .map(|roots| {
+                type Row<'v> = (
+                    <StarlarkArtifactView<'v> as UnpackValue<'v>>::Type,
+                    StarlarkStr,
+                );
+                type Rows<'v> = ValueOf<'v, StarlarkListOrTuple<'v, Row<'v>>>;
+
+                let mut paths: BuckMutInsertionMap<Artifact, &'v ProjectRelativePath> =
+                    BuckMutInsertionMap::new();
+                let mut explicit_declared = vec![false; self.inputs.len()];
+                TransitiveSetJsonProjection::visit_unique_values(roots, |value| {
+                    let rows = Rows::unpack_value_err(value)
+                        .map_err(|_| MappedRunError::InvalidProjectionRows)?;
+                    for row in rows.try_items::<(StarlarkArtifactView<'v>, &str)>() {
+                        let (artifact, path) =
+                            row.map_err(|_| MappedRunError::InvalidProjectionRows)?;
+                        let artifact = artifact.as_input_artifact_like().get_bound_artifact()?;
+                        if path.is_empty() {
+                            return Err(MappedRunError::EmptyProjectedPath.into());
+                        }
+                        let path = parse_path_ref("artifact_path_projections", path)?;
+                        if let Some((index, _, explicit)) = self.inputs.get_full(&artifact) {
+                            check_equal_paths(&artifact, explicit, path)?;
+                            explicit_declared[index] = true;
+                        } else {
+                            match paths.entry(artifact) {
+                                Entry::Occupied(entry) => {
+                                    check_equal_paths(entry.key(), entry.get(), path)?;
+                                }
+                                Entry::Vacant(entry) => {
+                                    entry.insert(path);
+                                }
+                            };
+                        }
+                    }
+                    Ok(())
+                })?;
+                buck2_error::Ok(ProjectedPaths {
+                    paths,
+                    explicit_declared,
+                })
+            })
+            .transpose()?;
+        Ok(ResolvedMappedRunLayout {
+            explicit: self,
+            projected,
+        })
+    }
+}
+
+fn check_equal_paths(
+    artifact: &Artifact,
+    first: &ProjectRelativePath,
+    second: &ProjectRelativePath,
+) -> buck2_error::Result<()> {
+    if first != second {
+        return Err(MappedRunError::ConflictingArtifactPaths {
+            artifact: artifact.to_string(),
+            first: first.to_owned(),
+            second: second.to_owned(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// A run's content dependencies and references that need a declared path, not more inputs.
+#[derive(Default)]
+pub(crate) struct ProjectedRunInputs {
+    pub(crate) contents: BuckMutInsertionSet<ArtifactGroup>,
+    path_only: BuckMutInsertionSet<ArtifactGroup>,
+    pub(crate) has_digest: bool,
+    collect_contents: bool,
+}
+
+impl ProjectedRunInputs {
+    pub(crate) fn new(collect_contents: bool) -> Self {
+        Self {
+            collect_contents,
+            ..Self::default()
+        }
+    }
+}
+
+impl<'v> CommandLineArtifactVisitor<'v> for ProjectedRunInputs {
+    fn visit_input(
+        &mut self,
+        input: ArtifactGroup,
+        props: InputProperties,
+        _tags: Vec<&ArtifactTag>,
+    ) {
+        let InputProperties { hidden, requires } = props;
+        match requires {
+            Requires::Contents if self.collect_contents => {
+                self.contents.insert(input);
+            }
+            Requires::Contents => {}
+            Requires::Path if !hidden => {
+                self.path_only.insert(input);
+            }
+            Requires::Path => {}
+            Requires::Digest => self.has_digest = true,
+        }
+    }
+
+    fn visit_declared_output(&mut self, _artifact: OutputArtifact<'v>, _tags: Vec<&ArtifactTag>) {}
+
+    fn visit_frozen_output(&mut self, _artifact: Artifact, _tags: Vec<&ArtifactTag>) {}
+
+    fn expand_transitive_set_projections(&self) -> bool {
+        // Preserve the requirements of command-line args projections. The JSON path projections
+        // are visited separately as one content group per root.
+        true
+    }
+}
+
+/// Borrows the fixed mapping, adding only paths supplied by the projections during this visit.
+pub(crate) struct ResolvedMappedRunLayout<'a, 'v> {
+    explicit: &'a MappedRunLayout,
+    projected: Option<ProjectedPaths<'v>>,
+}
+
+struct ProjectedPaths<'v> {
+    paths: BuckMutInsertionMap<Artifact, &'v ProjectRelativePath>,
+    /// An explicit mapping can also have been declared as a content input by a projection.
+    explicit_declared: Vec<bool>,
+}
+
+impl ResolvedMappedRunLayout<'_, '_> {
+    fn projected_paths(&self) -> impl Iterator<Item = (&Artifact, &ProjectRelativePath)> {
+        self.projected.iter().flat_map(|projected| {
+            projected
+                .paths
+                .iter()
+                .map(|(artifact, path)| (artifact, *path))
+        })
+    }
+
+    fn input(&self, artifact: &Artifact) -> Option<(usize, &ProjectRelativePath)> {
+        if let Some((index, _, path)) = self.explicit.inputs.get_full(artifact) {
+            Some((index, path))
+        } else {
+            let (index, _, path) = self.projected.as_ref()?.paths.get_full(artifact)?;
+            Some((self.explicit.inputs.len() + index, *path))
+        }
+    }
+
+    fn output(&self, artifact: &Artifact) -> Option<&ProjectRelativePath> {
+        match artifact.as_parts() {
+            (BaseArtifactKind::Build(build), projected) if projected.is_empty() => self
+                .explicit
+                .outputs
+                .get(build.get_path())
+                .map(|path| &**path),
+            _ => None,
+        }
+    }
+
+    fn validate_path_only(
+        &self,
+        declarations: &ProjectedRunInputs,
+        contains_group: impl Fn(&ArtifactGroup) -> bool,
+        contains_artifact: impl Fn(&Artifact) -> bool,
+    ) -> buck2_error::Result<()> {
+        for group in &declarations.path_only {
+            let declared = contains_group(group)
+                || bound_artifact(group).is_some_and(|artifact| {
+                    contains_artifact(artifact) || self.output(artifact).is_some()
+                });
+            if !declared {
+                return Err(MappedRunError::MappedPathOnlyInput(group.dupe()).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_query(
+        &mut self,
+        declarations: &ProjectedRunInputs,
+    ) -> buck2_error::Result<()> {
+        let projected = self
+            .projected
+            .as_mut()
+            .internal_error("Expected projected layout")?;
+        let mut all_inputs_known = true;
+        for group in &declarations.contents {
+            if let Some(artifact) = bound_artifact(group) {
+                if let Some((index, _, _)) = self.explicit.inputs.get_full(artifact) {
+                    projected.explicit_declared[index] = true;
+                } else if !projected.paths.contains_key(artifact) {
+                    return Err(MappedRunError::MissingArtifact(artifact.to_string()).into());
+                }
+            } else {
+                // Only execution can resolve the contents of an opaque group or promise.
+                all_inputs_known = false;
+            }
+        }
+        let projected = self
+            .projected
+            .as_ref()
+            .internal_error("Expected projected layout")?;
+        self.validate_path_only(
+            declarations,
+            |group| declarations.contents.contains(group),
+            |artifact| {
+                self.input(artifact).is_some_and(|(index, _)| {
+                    projected
+                        .explicit_declared
+                        .get(index)
+                        .copied()
+                        .unwrap_or(true)
+                })
+            },
+        )?;
+        if all_inputs_known {
+            for (artifact, &seen) in self
+                .explicit
+                .inputs
+                .keys()
+                .zip(&projected.explicit_declared)
+            {
+                if !seen {
+                    return Err(MappedRunError::UnreferencedInput(artifact.to_string()).into());
+                }
+            }
+        }
+        validate_mapped_paths(
+            self.explicit
+                .inputs
+                .values()
+                .chain(self.explicit.outputs.values())
+                .map(|path| &**path)
+                .chain(projected.paths.values().copied()),
+        )
+    }
+
+    pub(crate) fn execution_inputs<'a>(
         &self,
         ctx: &dyn ActionExecutionCtx,
-        groups: impl Iterator<Item = &'a ArtifactGroup>,
-        outputs: Vec<(CommandExecutionOutput, ProjectRelativePathBuf)>,
-    ) -> buck2_error::Result<CommandExecutionPaths> {
+        groups: impl Iterator<Item = &'a ArtifactGroupValues>,
+        declarations: Option<&ProjectedRunInputs>,
+    ) -> buck2_error::Result<Vec<MappedCommandInput>> {
         let executor_fs = ctx.executor_fs();
         let fs = executor_fs.fs();
-        let mut seen = vec![false; self.inputs.len()];
+        let num_projected = self
+            .projected
+            .as_ref()
+            .map_or(0, |projected| projected.paths.len());
+        let mut seen = vec![false; self.explicit.inputs.len() + num_projected];
         let mut inputs = Vec::with_capacity(seen.len());
-        let groups = groups.map(|group| ctx.artifact_values(group));
         for (artifact, value) in ArtifactGroupValues::iter_many(groups) {
-            let (index, _, path) = self
-                .inputs
-                .get_full(artifact)
+            let (index, path) = self
+                .input(artifact)
                 .ok_or_else(|| MappedRunError::MissingArtifact(artifact.to_string()))?;
             if std::mem::replace(&mut seen[index], true) {
                 continue;
@@ -196,30 +470,51 @@ impl MappedRunLayout {
                 .path_resolution_requires_artifact_value()
                 .then(|| value.content_based_path_hash());
             inputs.push(MappedCommandInput {
-                path: path.clone(),
+                path: path.to_owned(),
                 source: artifact.resolve_path(fs, hash.as_ref())?,
                 value: value.dupe(),
                 requires_materialization: artifact.requires_materialization(fs),
             });
         }
+        if let Some(declarations) = declarations {
+            self.validate_path_only(
+                declarations,
+                |group| ctx.has_staged_input(group),
+                |artifact| self.input(artifact).is_some_and(|(index, _)| seen[index]),
+            )?;
+        }
         if inputs.len() != seen.len() {
-            for (artifact, seen) in self.inputs.keys().zip(seen) {
+            let artifacts = self
+                .explicit
+                .inputs
+                .keys()
+                .chain(self.projected_paths().map(|(artifact, _)| artifact));
+            for (artifact, seen) in artifacts.zip(seen) {
                 if !seen {
                     return Err(MappedRunError::UnreferencedInput(artifact.to_string()).into());
                 }
             }
         }
+        Ok(inputs)
+    }
+
+    pub(crate) fn execution_paths(
+        &self,
+        ctx: &dyn ActionExecutionCtx,
+        inputs: Vec<MappedCommandInput>,
+        outputs: Vec<(CommandExecutionOutput, ProjectRelativePathBuf)>,
+    ) -> buck2_error::Result<CommandExecutionPaths> {
         CommandExecutionPaths::new_mapped(
             inputs,
             outputs,
-            self.working_directory.clone(),
+            self.explicit.working_directory.clone(),
             ctx.digest_config(),
             Some(&ctx.run_action_knobs().action_paths_interner),
         )
     }
 }
 
-impl ArtifactPathMapper for MappedRunLayout {
+impl ArtifactPathMapper for ResolvedMappedRunLayout<'_, '_> {
     fn get(&self, _artifact: &Artifact) -> Option<&ContentBasedPathHash> {
         None
     }
@@ -229,9 +524,9 @@ impl ArtifactPathMapper for MappedRunLayout {
     }
 }
 
-impl MappedArtifactPathResolver for MappedRunLayout {
+impl MappedArtifactPathResolver for ResolvedMappedRunLayout<'_, '_> {
     fn working_directory(&self) -> &ProjectRelativePath {
-        &self.working_directory
+        &self.explicit.working_directory
     }
 
     fn resolve(
@@ -240,17 +535,19 @@ impl MappedArtifactPathResolver for MappedRunLayout {
         is_output: bool,
     ) -> buck2_error::Result<&ProjectRelativePath> {
         let path = if is_output {
-            match artifact.as_parts() {
-                (BaseArtifactKind::Build(build), projected) if projected.is_empty() => {
-                    self.outputs.get(build.get_path())
-                }
-                _ => None,
-            }
+            self.output(artifact)
         } else {
-            self.inputs.get(artifact)
+            self.input(artifact).map(|(_, path)| path)
         };
-        path.map(|path| &**path)
-            .ok_or_else(|| MappedRunError::MissingArtifact(artifact.to_string()).into())
+        path.ok_or_else(|| MappedRunError::MissingArtifact(artifact.to_string()).into())
+    }
+}
+
+fn bound_artifact(group: &ArtifactGroup) -> Option<&Artifact> {
+    match group {
+        ArtifactGroup::Artifact(artifact) => Some(artifact),
+        ArtifactGroup::Promise(promise) => promise.promise_artifact.get(),
+        ArtifactGroup::TransitiveSetProjection(_) => None,
     }
 }
 
@@ -265,6 +562,13 @@ fn output_key<'a>(output: &'a OutputArtifact<'_>) -> buck2_error::Result<BuildAr
 }
 
 fn parse_path(parameter: &'static str, path: &str) -> buck2_error::Result<ProjectRelativePathBuf> {
+    Ok(parse_path_ref(parameter, path)?.to_owned())
+}
+
+fn parse_path_ref<'a>(
+    parameter: &'static str,
+    path: &'a str,
+) -> buck2_error::Result<&'a ProjectRelativePath> {
     // Drive prefixes and alternate data streams must not become filesystem paths on Windows.
     let invalid_path = || MappedRunError::InvalidPath {
         parameter,
@@ -273,7 +577,5 @@ fn parse_path(parameter: &'static str, path: &str) -> buck2_error::Result<Projec
     if path.contains([':', '\0']) {
         return Err(invalid_path().into());
     }
-    Ok(ProjectRelativePath::new(path)
-        .map_err(|_| invalid_path())?
-        .to_owned())
+    ProjectRelativePath::new(path).map_err(|_| invalid_path().into())
 }

@@ -289,3 +289,145 @@ async fn test_mapped_root_excludes_the_project_build_file(buck: &Buck) -> anyhow
     assert_eq!(std::fs::read(output)?, b"private root\n");
     Ok(())
 }
+
+async fn copy_projection_digest(buck: &Buck, target: &str) -> anyhow::Result<String> {
+    let build = buck
+        .build(&[target, "--local-only", "--no-remote-cache"])
+        .await?;
+    let output = build.build_report()?.output_for_target(target)?;
+    assert_eq!(std::fs::read(output)?, b"first\nsecond\n", "{target}");
+    local_action_digest(buck).await
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_projected_paths_match_flat_paths(buck: &Buck) -> anyhow::Result<()> {
+    let flat = copy_projection_digest(buck, "//:projection_flat").await?;
+    let stdout = buck
+        .aquery(&["//:projection_shared", "-a", "^cmd$"])
+        .await?
+        .stdout;
+    let query: Value = serde_json::from_str(&stdout)?;
+    let commands: Vec<_> = query
+        .as_object()
+        .context("Expected an object in aquery output")?
+        .values()
+        .filter_map(|node| node["cmd"].as_str())
+        .collect();
+    anyhow::ensure!(commands.len() == 1, "Expected one queried command: {query}");
+    assert!(
+        commands[0].ends_with(", copy, inputs/first, outputs/result.txt]"),
+        "Expected the projected-only argv element to use its mapped path: {commands:?}"
+    );
+    let shared = copy_projection_digest(buck, "//:projection_shared").await?;
+    assert_eq!(flat, shared);
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_projected_paths_coalesce_equal_bindings(buck: &Buck) -> anyhow::Result<()> {
+    let flat = copy_projection_digest(buck, "//:projection_overlap_flat").await?;
+    for target in [
+        "//:projection_diamond",
+        "//:projection_independent_roots",
+        "//:projection_explicit",
+    ] {
+        assert_eq!(
+            copy_projection_digest(buck, target).await?,
+            flat,
+            "{target}"
+        );
+    }
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_projected_paths_reject_invalid_bindings(buck: &Buck) -> anyhow::Result<()> {
+    let malformed =
+        r"Expected artifact_path_projections node to contain \(bound input artifact, path\) pairs";
+    for (case, reason) in [
+        ("malformed_node", malformed),
+        ("malformed_row", malformed),
+        ("malformed_artifact", malformed),
+        ("malformed_path", malformed),
+        ("projected_output", malformed),
+        (
+            "absolute",
+            "Invalid `artifact_path_projections` path `/inputs/first`: expected a normalized relative path",
+        ),
+        (
+            "parent",
+            r"Invalid `artifact_path_projections` path `\.\./first`: expected a normalized relative path",
+        ),
+        ("empty_path", "requires a nonempty path for each artifact"),
+        ("two_paths", "Conflicting mapped paths for artifact"),
+        (
+            "equal_bytes",
+            "Duplicate or empty action path `inputs/first`",
+        ),
+        (
+            "ancestor",
+            "Conflicting action paths `inputs/first` and `inputs/first/child`",
+        ),
+        (
+            "output_collision",
+            "Duplicate or empty action path `inputs/first`",
+        ),
+        (
+            "escaping_symlink",
+            "Symlink `link` escapes its mapped artifact `inputs/tree`",
+        ),
+        ("digest_only", "cannot be used with `salt_hidden`"),
+        (
+            "unmapped_input",
+            r"Missing `artifact_paths` entry for artifact .*b\.txt",
+        ),
+        ("explicit_duplicate", "Duplicate `artifact_paths` entry"),
+        (
+            "explicit_duplicate_with_projection",
+            "Duplicate `artifact_paths` entry",
+        ),
+    ] {
+        buck.build(&[&format!("//:projection_{case}"), "--local-only"])
+            .await
+            .expect_failure()
+            .assert_stderr_matches(reason);
+    }
+    buck.aquery(&["//:projection_output_collision", "-a", "^cmd$"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("Duplicate or empty action path `inputs/first`");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_projected_paths_only_render_declared_content(buck: &Buck) -> anyhow::Result<()> {
+    let reason = r"Path-only mapped artifact .*generated\.txt.* must also be declared as an input";
+    buck.aquery(&["//:projection_path_only", "-a", "^cmd$"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches(reason);
+    buck.build(&["//:projection_path_only", "--local-only"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches(reason);
+
+    let target = "//:projection_path_and_contents";
+    let build = buck.build(&[target, "--local-only"]).await?;
+    let output = build.build_report()?.output_for_target(target)?;
+    assert_eq!(std::fs::read(output)?, b"first\n");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_projected_paths_still_need_an_explicit_output(buck: &Buck) -> anyhow::Result<()> {
+    // A projection activates mapped mode, but it cannot declare or map an output.
+    buck.build(&["//:projection_no_outputs", "--local-only"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("expected at least one output artifact, did not get any");
+    buck.build(&["//:projection_unmapped_output", "--local-only"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches(r"Missing `artifact_paths` entry for artifact .*result\.txt");
+    Ok(())
+}
