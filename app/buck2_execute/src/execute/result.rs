@@ -500,14 +500,18 @@ impl CommandExecutionReport {
     ) -> buck2_data::CommandExecutionDetails {
         let signed_exit_code = self.exit_code;
 
-        let std_pair = self.std_streams.to_lossy().await;
         let succeeded = matches!(self.status, CommandExecutionStatus::Success { .. });
-        let stdout = match stdout {
-            IncludeStdout::UnlessSucceeded if succeeded => String::new(),
-            IncludeStdout::Always | IncludeStdout::UnlessSucceeded => std_pair.stdout,
+        let (stdout, stderr_text) = match stdout {
+            IncludeStdout::UnlessSucceeded if succeeded => {
+                (String::new(), self.std_streams.to_lossy_stderr().await)
+            }
+            IncludeStdout::Always | IncludeStdout::UnlessSucceeded => {
+                let streams = self.std_streams.to_lossy().await;
+                (streams.stdout, streams.stderr)
+            }
         };
         let stderr = match stderr {
-            IncludeStderr::Always => std_pair.stderr,
+            IncludeStderr::Always => stderr_text,
             IncludeStderr::Never => String::new(),
         };
         let command_detail = match command_detail {
@@ -545,15 +549,23 @@ impl FromResidual<ControlFlow<Self, Infallible>> for CommandExecutionResult {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Instant;
 
     use buck2_common::cas_digest::CasDigest;
+    use buck2_core::error::SoftErrorContext;
+    use buck2_core::error::with_soft_error_context;
+    use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
     use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
     use buck2_data::local_command::EnvironmentRule;
     use buck2_hash::BuckFixedSortedMap;
     use buck2_util::time_span::TimeSpan;
 
     use super::*;
+    use crate::digest_config::DigestConfig;
+    use crate::execute::kind::RemoteCommandExecutionDetails;
+    use crate::re::manager::UnconfiguredRemoteExecutionClient;
+    use crate::re::streams::RemoteCommandStdStreams;
 
     fn make_simple_report() -> CommandExecutionReport {
         // The field values correspond to what `make_simple_proto()` builds.
@@ -731,6 +743,92 @@ mod tests {
         expected_proto.details.as_mut().unwrap().cmd_stdout = "".to_owned();
 
         assert_eq!(proto, expected_proto);
+    }
+
+    fn make_cached_report(result: &TActionResult2) -> CommandExecutionReport {
+        let mut report = make_simple_report();
+        let use_case = RemoteExecutorUseCase::buck2_default();
+        let client = UnconfiguredRemoteExecutionClient::testing_new_dummy().with_use_case(use_case);
+        report.status = CommandExecutionStatus::Success {
+            execution_kind: CommandExecutionKind::ActionCache {
+                details: RemoteCommandExecutionDetails::new(
+                    CasDigest::new_blake3([0; 32], 123),
+                    None,
+                    None,
+                    use_case,
+                    &remote_execution::Platform::default(),
+                ),
+            },
+        };
+        report.exit_code = Some(0);
+        report.std_streams = CommandStdStreams::Remote(RemoteCommandStdStreams::new(
+            result,
+            &client,
+            DigestConfig::testing_default(),
+        ));
+        report
+    }
+
+    fn render_digest_stdout_report(stdout: IncludeStdout) -> buck2_data::CommandExecutionDetails {
+        let report = make_cached_report(&TActionResult2 {
+            stdout_digest: Some(remote_execution::TDigest {
+                hash: "ab".repeat(32),
+                size_in_bytes: 128,
+                ..Default::default()
+            }),
+            stderr_raw: Some(b"warning\n".to_vec()),
+            ..Default::default()
+        });
+        // An attempted download through the disconnected client must fail the test, even if
+        // the report would subsequently discard the resulting diagnostic.
+        let context = SoftErrorContext::new("only=action_output_download_failed", "").unwrap();
+        with_soft_error_context(Some(Arc::new(context)), || {
+            futures::executor::block_on(report.to_command_execution_proto(
+                stdout,
+                IncludeStderr::Always,
+                IncludeCommandDetail::Always,
+            ))
+            .details
+            .unwrap()
+        })
+    }
+
+    #[test]
+    fn test_to_command_execution_proto_omits_digest_stdout_without_download() {
+        let details = render_digest_stdout_report(IncludeStdout::UnlessSucceeded);
+        assert!(details.cmd_stdout.is_empty());
+        assert_eq!(details.cmd_stderr, "warning\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "the underlying RE connection has terminated")]
+    fn test_to_command_execution_proto_always_reads_digest_stdout() {
+        render_digest_stdout_report(IncludeStdout::Always);
+    }
+
+    #[tokio::test]
+    async fn test_to_command_execution_proto_omission_keeps_explicit_raw_stdout() {
+        let stdout = vec![b'A', 0xff, b'C'];
+        let report = make_cached_report(&TActionResult2 {
+            stdout_raw: Some(stdout.clone()),
+            stderr_raw: Some(b"warning\n".to_vec()),
+            ..Default::default()
+        });
+        let details = report
+            .to_command_execution_proto(
+                IncludeStdout::UnlessSucceeded,
+                IncludeStderr::Always,
+                IncludeCommandDetail::Always,
+            )
+            .await
+            .details
+            .unwrap();
+        assert!(details.cmd_stdout.is_empty());
+        assert_eq!(details.cmd_stderr, "warning\n");
+        assert_eq!(
+            report.std_streams.into_bytes().await.unwrap().stdout,
+            stdout
+        );
     }
 
     #[tokio::test]
