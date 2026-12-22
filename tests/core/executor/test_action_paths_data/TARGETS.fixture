@@ -18,9 +18,24 @@ copy(name = "example", first = "a.txt", second = "b.txt")
 
 normal(name = "default_layout", first = "a.txt", second = "b.txt")
 
-copy(name = "parallel_a", case = "parallel", first = "a.txt", second = "b.txt")
+parallel_rendezvous = read_config("fixture", "parallel_rendezvous", "")
+copy(
+    name = "parallel_a",
+    case = "parallel",
+    first = "a.txt",
+    parallel_rendezvous = parallel_rendezvous,
+    parallel_role = "a",
+    second = "b.txt",
+)
 
-copy(name = "parallel_b", case = "parallel", first = "b.txt", second = "a.txt")
+copy(
+    name = "parallel_b",
+    case = "parallel",
+    first = "b.txt",
+    parallel_rendezvous = parallel_rendezvous,
+    parallel_role = "b",
+    second = "a.txt",
+)
 
 [
     copy(name = case, case = case, first = "a.txt", second = "b.txt")

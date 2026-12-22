@@ -31,7 +31,6 @@ use buck2_build_api::interpreter::rule_defs::cmd_args::Requires;
 use buck2_build_api::interpreter::rule_defs::cmd_args::SimpleCommandLineArtifactVisitor;
 use buck2_build_api::interpreter::rule_defs::transitive_set::TransitiveSetJsonProjection;
 use buck2_core::content_hash::ContentBasedPathHash;
-use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::buck_out_path::BuildArtifactPath;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
@@ -41,6 +40,8 @@ use buck2_execute::execute::request::CommandExecutionPaths;
 use buck2_execute::execute::request::MappedCommandInput;
 use buck2_execute::execute::request::MappedInputTree;
 use buck2_execute::execute::request::MappedInputTreeBuilder;
+use buck2_execute::execute::request::parse_mapped_path;
+use buck2_execute::execute::request::resolve_mapped_input_source;
 use buck2_execute::execute::request::validate_mapped_paths;
 use buck2_hash::BuckFixedInsertionMap;
 use buck2_hash::BuckMutInsertionMap;
@@ -219,7 +220,6 @@ impl MappedRunLayout {
         if staged.len() != roots.len() {
             return None;
         }
-        let fs = ctx.fs();
         let mut builder = MappedInputTreeBuilder::new();
         for root in staged {
             builder.merge(root.as_deref()?).ok()?;
@@ -242,7 +242,7 @@ impl MappedRunLayout {
                         return None;
                     }
                     if let Some(path) = self.inputs.get(artifact) {
-                        builder.insert(fs, artifact, path, value).ok()?;
+                        builder.insert(artifact, path, value).ok()?;
                     } else {
                         projected_direct_inputs.push((artifact, value));
                     }
@@ -258,12 +258,12 @@ impl MappedRunLayout {
             )
             .ok()?;
         for (artifact, value) in projected_direct_inputs {
-            if tree.binding(artifact, fs).ok()??.value() != value {
+            if tree.binding(artifact).ok()??.value() != value {
                 return None;
             }
         }
         for (artifact, path) in &self.inputs {
-            if tree.binding(artifact, fs).ok()??.path() != path {
+            if tree.binding(artifact).ok()??.path() != path {
                 return None;
             }
         }
@@ -272,7 +272,7 @@ impl MappedRunLayout {
                 continue;
             }
             let artifact = bound_artifact(group)?;
-            if tree.binding(artifact, fs).ok()?.is_none() && self.output(artifact).is_none() {
+            if tree.binding(artifact).ok()?.is_none() && self.output(artifact).is_none() {
                 return None;
             }
         }
@@ -543,12 +543,10 @@ impl ResolvedMappedRunLayout<'_, '_> {
             if std::mem::replace(&mut seen[index], true) {
                 continue;
             }
-            let hash = artifact
-                .path_resolution_requires_artifact_value()
-                .then(|| value.content_based_path_hash());
+            let source = resolve_mapped_input_source(fs, artifact, value)?;
             inputs.push(MappedCommandInput {
                 path: path.to_owned(),
-                source: artifact.resolve_path(fs, hash.as_ref())?,
+                source,
                 value: value.dupe(),
                 requires_materialization: artifact.requires_materialization(fs),
             });
@@ -623,7 +621,6 @@ impl MappedArtifactPathResolver for ResolvedMappedRunLayout<'_, '_> {
 pub(crate) struct SharedMappedRunLayout<'a> {
     pub(crate) explicit: &'a MappedRunLayout,
     pub(crate) tree: &'a MappedInputTree,
-    pub(crate) fs: &'a ArtifactFs,
 }
 
 impl ArtifactPathMapper for SharedMappedRunLayout<'_> {
@@ -649,9 +646,7 @@ impl MappedArtifactPathResolver for SharedMappedRunLayout<'_> {
         let path = if is_output {
             self.explicit.output(artifact)
         } else {
-            self.tree
-                .binding(artifact, self.fs)?
-                .map(|binding| binding.path())
+            self.tree.binding(artifact)?.map(|binding| binding.path())
         };
         path.ok_or_else(|| MappedRunError::MissingArtifact(artifact.to_string()).into())
     }
@@ -683,13 +678,11 @@ fn parse_path_ref<'a>(
     parameter: &'static str,
     path: &'a str,
 ) -> buck2_error::Result<&'a ProjectRelativePath> {
-    // Drive prefixes and alternate data streams must not become filesystem paths on Windows.
-    let invalid_path = || MappedRunError::InvalidPath {
-        parameter,
-        path: path.to_owned(),
-    };
-    if path.contains([':', '\0']) {
-        return Err(invalid_path().into());
-    }
-    ProjectRelativePath::new(path).map_err(|_| invalid_path().into())
+    parse_mapped_path(path).ok_or_else(|| {
+        MappedRunError::InvalidPath {
+            parameter,
+            path: path.to_owned(),
+        }
+        .into()
+    })
 }

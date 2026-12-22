@@ -2206,7 +2206,7 @@ mod tests {
         let value = ArtifactValue::file(FileMetadata::empty(digest.cas_digest_config()));
         let mapped_path = ProjectRelativePath::new("a/b/input").unwrap();
         let mut tree = MappedInputTreeBuilder::new();
-        tree.insert(&fs, &artifact, mapped_path, &value)?;
+        tree.insert(&artifact, mapped_path, &value)?;
         let paths = CommandExecutionPaths::new_shared_mapped(
             Arc::new(tree.finish(digest, &INTERNER)?),
             &fs,

@@ -59,6 +59,8 @@ mod mapped_inputs;
 
 pub use mapped::MappedCommandInput;
 use mapped::MappedCommandLayout;
+pub use mapped::parse_mapped_path;
+pub use mapped::resolve_mapped_input_source;
 pub use mapped::validate_mapped_entry;
 pub use mapped::validate_mapped_paths;
 pub use mapped_inputs::MappedDirectoryInterner;

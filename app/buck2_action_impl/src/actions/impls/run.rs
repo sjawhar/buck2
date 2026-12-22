@@ -1042,7 +1042,6 @@ impl RunAction {
         let resolver = SharedMappedRunLayout {
             explicit: declared_layout,
             tree: &tree,
-            fs: ctx.fs(),
         };
         let (expanded, digest, outputs) = self
             .expand_mapped_command_line(ctx, None, declared_layout, &resolver)
@@ -1059,6 +1058,53 @@ impl RunAction {
         Some((expanded, digest, paths))
     }
 
+    fn prepare_mapped<'v>(
+        &'v self,
+        visitor: &mut RunActionVisitor<'v>,
+        ctx: &dyn ActionExecutionCtx,
+        declared_layout: &MappedRunLayout,
+    ) -> buck2_error::Result<(
+        ExpandedCommandLine,
+        ExpandedCommandLineDigestForDepFiles,
+        CommandExecutionPaths,
+    )> {
+        let roots = self.values().artifact_path_projections.as_deref();
+        if let Some(prepared) =
+            roots.and_then(|roots| self.try_prepare_shared(ctx, declared_layout, roots))
+        {
+            return Ok(prepared);
+        }
+
+        // Replay from the start so the ordinary preparation determines which error wins.
+        let layout = declared_layout.resolve(roots)?;
+        let (expanded, digest, outputs, inputs) = if roots.is_some() {
+            let declarations = self.projected_run_inputs(false)?;
+            let inputs = layout.execution_inputs(
+                ctx,
+                ctx.staged_inputs().map(|(_, values)| values),
+                Some(&declarations),
+            )?;
+            let (expanded, digest, outputs) =
+                self.expand_mapped_command_line(ctx, None, declared_layout, &layout)?;
+            (expanded, digest, outputs, inputs)
+        } else {
+            let (expanded, digest, outputs) = self.expand_mapped_command_line(
+                ctx,
+                Some(&mut *visitor),
+                declared_layout,
+                &layout,
+            )?;
+            let inputs = layout.execution_inputs(
+                ctx,
+                visitor.inputs().map(|group| ctx.artifact_values(group)),
+                None,
+            )?;
+            (expanded, digest, outputs, inputs)
+        };
+        let paths = layout.execution_paths(ctx, inputs, outputs)?;
+        Ok((expanded, digest, paths))
+    }
+
     async fn prepare<'v>(
         &'v self,
         visitor: &mut RunActionVisitor<'v>,
@@ -1073,42 +1119,8 @@ impl RunAction {
         let (expanded, digest, worker, salt, paths) = if let Some(declared_layout) =
             self.inner.mapped_layout.as_deref()
         {
-            let roots = self.values().artifact_path_projections.as_deref();
-            if let Some((expanded, digest, paths)) =
-                roots.and_then(|roots| self.try_prepare_shared(ctx, declared_layout, roots))
-            {
-                (expanded, digest, None, None, paths)
-            } else {
-                // Replay from the start: only the existing preparation determines which
-                // error wins when a projected action cannot be proven valid.
-                let layout = declared_layout.resolve(roots)?;
-                let (expanded, digest, outputs, inputs) = if roots.is_some() {
-                    let declarations = self.projected_run_inputs(false)?;
-                    let inputs = layout.execution_inputs(
-                        ctx,
-                        ctx.staged_inputs().map(|(_, values)| values),
-                        Some(&declarations),
-                    )?;
-                    let (expanded, digest, outputs) =
-                        self.expand_mapped_command_line(ctx, None, declared_layout, &layout)?;
-                    (expanded, digest, outputs, inputs)
-                } else {
-                    let (expanded, digest, outputs) = self.expand_mapped_command_line(
-                        ctx,
-                        Some(&mut *visitor),
-                        declared_layout,
-                        &layout,
-                    )?;
-                    let inputs = layout.execution_inputs(
-                        ctx,
-                        visitor.inputs().map(|group| ctx.artifact_values(group)),
-                        None,
-                    )?;
-                    (expanded, digest, outputs, inputs)
-                };
-                let paths = layout.execution_paths(ctx, inputs, outputs)?;
-                (expanded, digest, None, None, paths)
-            }
+            let (expanded, digest, paths) = self.prepare_mapped(visitor, ctx, declared_layout)?;
+            (expanded, digest, None, None, paths)
         } else {
             let (expanded, digest, worker, salt) =
                 self.expand_command_line_and_worker(ctx, visitor)?;

@@ -600,7 +600,7 @@ mod tests {
             "original",
         )));
         let mut builder = MappedInputTreeBuilder::new();
-        builder.insert(&fs, &artifact, &path("mapped"), &value)?;
+        builder.insert(&artifact, &path("mapped"), &value)?;
         let shared = CommandExecutionPaths::new_shared_mapped(
             Arc::new(builder.finish(digest, &INTERNER)?),
             &fs,

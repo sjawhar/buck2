@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+use std::path::Path;
+
 use anyhow::Context;
 use buck2_e2e::prelude::*;
 use buck2_e2e::utils::filter_events;
@@ -161,7 +163,17 @@ async fn test_mapped_transitive_set_input_requirements(buck: &Buck) -> anyhow::R
 }
 
 #[buck_test(skip_for_os = ["windows"])]
-async fn test_concurrent_actions_reuse_mapped_names(buck: &Buck) -> anyhow::Result<()> {
+async fn test_concurrent_actions_reuse_mapped_names(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let rendezvous = tmp_path.canonicalize()?;
+    let rendezvous_config = format!(
+        "fixture.parallel_rendezvous={}",
+        rendezvous
+            .to_str()
+            .context("Rendezvous directory must be UTF-8")?
+    );
     let build = buck
         .build(&[
             "//:parallel_a",
@@ -169,6 +181,8 @@ async fn test_concurrent_actions_reuse_mapped_names(buck: &Buck) -> anyhow::Resu
             "--local-only",
             "--no-remote-cache",
             "--num-threads=2",
+            "-c",
+            &rendezvous_config,
         ])
         .await?;
     let report = build.build_report()?;
@@ -177,6 +191,12 @@ async fn test_concurrent_actions_reuse_mapped_names(buck: &Buck) -> anyhow::Resu
     assert_ne!(a, b);
     assert_eq!(std::fs::read(a)?, b"first\nsecond\n");
     assert_eq!(std::fs::read(b)?, b"second\nfirst\n");
+    for role in ["a", "b"] {
+        assert!(
+            rendezvous.join(format!("{role}.ready")).is_file(),
+            "Local child {role} did not signal entry"
+        );
+    }
 
     let log = buck.log(&["show"]).await?;
     let mut active = Vec::new();

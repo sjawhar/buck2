@@ -482,7 +482,7 @@ impl CasDownloader<'_> {
     ) -> buck2_error::Result<BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>> {
         phases.tree_count = output_spec.output_directories().len() as u64;
         let mut start = Instant::now();
-        let mapped = paths.mapped_working_directory().is_some();
+        let mapped = paths.is_mapped();
         let mut output_tree = if mapped {
             ActionDirectoryBuilder::empty_non_exhaustive()
         } else {

@@ -13,12 +13,11 @@ use std::sync::Arc;
 use allocative::Allocative;
 use async_trait::async_trait;
 use buck2_artifact::artifact::artifact_type::Artifact;
-use buck2_core::fs::artifact_path_resolver::ArtifactFs;
-use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::digest_config::HasDigestConfig;
 use buck2_execute::execute::request::MappedInputTree;
 use buck2_execute::execute::request::MappedInputTreeBuilder;
+use buck2_execute::execute::request::parse_mapped_path;
 use derive_more::Display;
 use dice::DiceComputations;
 use dice::EqualityBehavior;
@@ -136,7 +135,9 @@ impl Key for MappedProjectionKey {
                 _ => Ok(None),
             })
             .await;
-        let fs = ctx.get_artifact_fs().await.map_err(|_| ())?;
+        // A filesystem configuration error must abort staging before this key returns a tree.
+        // Local staging and upload resolve original paths separately.
+        ctx.get_artifact_fs().await.map_err(|_| ())?;
         let digest = ctx.global_data().get_digest_config();
         let interner = &ctx
             .per_transaction_data()
@@ -148,7 +149,6 @@ impl Key for MappedProjectionKey {
             .by_ref(|set| {
                 insert_local_rows(
                     &mut builder,
-                    fs,
                     set.get_projection_value(projection).ok()?,
                     &ordinary.0.values,
                 )
@@ -185,7 +185,6 @@ impl Key for MappedProjectionKey {
 
 fn insert_local_rows<'v>(
     builder: &mut MappedInputTreeBuilder,
-    fs: &ArtifactFs,
     node: Option<Value<'v>>,
     values: &[(Artifact, ArtifactValue)],
 ) -> Option<()> {
@@ -203,15 +202,15 @@ fn insert_local_rows<'v>(
     for row in rows.try_items::<(StarlarkArtifactView<'v>, &str)>() {
         let (artifact, path) = row.ok()?;
         let artifact = artifact.non_promise_artifact().ok()?;
-        if path.is_empty() || path.contains([':', '\0']) {
+        if path.is_empty() {
             return None;
         }
-        let path = ProjectRelativePath::new(path).ok()?;
+        let path = parse_mapped_path(path)?;
         let (index, (_, value)) = values
             .iter()
             .enumerate()
             .find(|(_, (a, _))| a == &artifact)?;
-        builder.insert(fs, &artifact, path, value).ok()?;
+        builder.insert(&artifact, path, value).ok()?;
         seen[index] = true;
     }
     (!seen.contains(&false)).then_some(())

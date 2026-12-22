@@ -33,6 +33,8 @@ use crate::directory::ActionDirectoryMember;
 use crate::directory::ActionSharedDirectory;
 use crate::directory::LazyActionDirectoryBuilder;
 use crate::execute::request::mapped::MappedCommandInput;
+use crate::execute::request::mapped::has_forbidden_mapped_path_chars;
+use crate::execute::request::mapped::resolve_mapped_input_source;
 use crate::execute::request::mapped::validate_mapped_entry;
 
 pub type MappedDirectoryInterner =
@@ -60,11 +62,7 @@ impl MappedInputBinding {
     }
 
     fn source(&self, fs: &ArtifactFs) -> buck2_error::Result<ProjectRelativePathBuf> {
-        let hash = self
-            .artifact
-            .path_resolution_requires_artifact_value()
-            .then(|| self.value.content_based_path_hash());
-        self.artifact.resolve_path(fs, hash.as_ref())
+        resolve_mapped_input_source(fs, self.artifact(), self.value())
     }
 }
 
@@ -81,11 +79,7 @@ impl MappedInputTree {
         &self.directory
     }
 
-    pub fn binding(
-        &self,
-        artifact: &Artifact,
-        _fs: &ArtifactFs,
-    ) -> buck2_error::Result<Option<&MappedInputBinding>> {
+    pub fn binding(&self, artifact: &Artifact) -> buck2_error::Result<Option<&MappedInputBinding>> {
         with_reverse_components(artifact, |parts| {
             match self.reverse.get(parts.iter().copied()) {
                 Some(binding) if binding.artifact() != artifact => {
@@ -417,7 +411,6 @@ impl MappedInputTreeBuilder {
 
     pub fn insert(
         &mut self,
-        _fs: &ArtifactFs,
         artifact: &Artifact,
         path: &ProjectRelativePath,
         value: &ArtifactValue,
@@ -425,7 +418,7 @@ impl MappedInputTreeBuilder {
         if path.is_empty() {
             return Err(duplicate_path(path));
         }
-        if path.as_str().contains([':', '\0']) {
+        if has_forbidden_mapped_path_chars(path.as_str()) {
             return Err(buck2_error!(
                 ErrorTag::Input,
                 "Invalid mapped input path `{path}`"
@@ -544,69 +537,68 @@ mod tests {
     }
 
     fn fragment(
-        fs: &ArtifactFs,
         i: &MappedDirectoryInterner,
         artifact: &Artifact,
         alias: &str,
         value: &ArtifactValue,
     ) -> MappedInputTree {
         let mut builder = MappedInputTreeBuilder::new();
-        builder.insert(fs, artifact, path(alias), value).unwrap();
+        builder.insert(artifact, path(alias), value).unwrap();
         builder.finish(DigestConfig::testing_default(), i).unwrap()
     }
 
     #[test]
     fn rejects_distinct_artifacts_with_equal_bytes_at_the_same_alias() {
-        let root = ProjectRootTemp::new().unwrap();
-        let fs = fs_at(&root);
         let i = MappedDirectoryInterner::new();
         let value = ArtifactValue::file(DigestConfig::testing_default().empty_file());
-        let a = build_artifact(0);
-        let b = build_artifact(1);
+        let a = source("first");
+        let b = source("second");
         assert_ne!(a, b);
-        let left = fragment(&fs, &i, &a, "inputs/file", &value);
-        let right = fragment(&fs, &i, &b, "inputs/file", &value);
+        let left = fragment(&i, &a, "inputs/file", &value);
+        let right = fragment(&i, &b, "inputs/file", &value);
         assert!(left.directory().ptr_eq(right.directory()));
 
         let mut union = MappedInputTreeBuilder::new();
         union.merge(&left).unwrap();
-        assert!(union.merge(&right).is_err());
-        assert!(union.insert(&fs, &b, path("inputs/file"), &value).is_err());
+        let merge_error = union.merge(&right).unwrap_err();
+        let insert_error = union.insert(&b, path("inputs/file"), &value).unwrap_err();
+        for error in [merge_error, insert_error] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("Duplicate or empty action path `inputs/file`"),
+                "{error:#}",
+            );
+        }
         let unchanged = union.finish(DigestConfig::testing_default(), &i).unwrap();
-        assert_eq!(unchanged.binding(&a, &fs).unwrap().unwrap().artifact(), &a);
-        assert!(unchanged.binding(&b, &fs).is_err());
+        assert_eq!(unchanged.binding(&a).unwrap().unwrap().artifact(), &a);
+        assert!(unchanged.binding(&b).unwrap().is_none());
     }
 
     #[test]
     fn rejects_reverse_alias_conflicts_and_ambiguous_logical_paths() {
-        let root = ProjectRootTemp::new().unwrap();
-        let fs = fs_at(&root);
         let i = MappedDirectoryInterner::new();
         let value = ArtifactValue::file(DigestConfig::testing_default().empty_file());
         let a = build_artifact(0);
-        let left = fragment(&fs, &i, &a, "first", &value);
+        let b = build_artifact(1);
+        let left = fragment(&i, &a, "first", &value);
         let mut union = MappedInputTreeBuilder::new();
         union.merge(&left).unwrap();
-        for other in [&a, &build_artifact(1)] {
-            assert!(
-                union
-                    .merge(&fragment(&fs, &i, other, "second", &value))
-                    .is_err()
-            );
-            assert!(union.insert(&fs, other, path("second"), &value).is_err());
+        for other in [&a, &b] {
+            assert!(union.merge(&fragment(&i, other, "second", &value)).is_err());
+            assert!(union.insert(other, path("second"), &value).is_err());
         }
         let unchanged = union.finish(DigestConfig::testing_default(), &i).unwrap();
         assert!(!unchanged.overlaps_path(path("second")));
         assert_eq!(
-            unchanged.binding(&a, &fs).unwrap().unwrap().path(),
-            path("first"),
+            unchanged.binding(&a).unwrap().unwrap().path(),
+            path("first")
         );
+        assert!(unchanged.binding(&b).is_err());
     }
 
     #[test]
     fn rejects_directory_ancestor_conflicts_in_both_directions() {
-        let root = ProjectRootTemp::new().unwrap();
-        let fs = fs_at(&root);
         let i = MappedDirectoryInterner::new();
         let digest = DigestConfig::testing_default();
         let dir = ArtifactValue::dir(
@@ -621,23 +613,30 @@ mod tests {
             ((&a, "inputs/dir", &dir), (&b, "inputs/dir/file", &file)),
             ((&b, "inputs/dir/file", &file), (&a, "inputs/dir", &dir)),
         ] {
-            let mut union = MappedInputTreeBuilder::new();
-            union
-                .merge(&fragment(&fs, &i, first.0, first.1, first.2))
-                .unwrap();
+            let first_tree = fragment(&i, first.0, first.1, first.2);
+            let assert_unchanged = |builder: MappedInputTreeBuilder| {
+                let unchanged = builder.finish(digest, &i).unwrap();
+                assert!(unchanged.overlaps_path(path(second.1)));
+                assert!(!unchanged.overlaps_path(path("inputs/directory")));
+                let binding = unchanged.binding(first.0).unwrap().unwrap();
+                assert_eq!(binding.path(), path(first.1));
+                assert_eq!(binding.value(), first.2);
+                assert!(unchanged.binding(second.0).unwrap().is_none());
+            };
+
+            let mut merged = MappedInputTreeBuilder::new();
+            merged.merge(&first_tree).unwrap();
             assert!(
-                union
-                    .merge(&fragment(&fs, &i, second.0, second.1, second.2))
+                merged
+                    .merge(&fragment(&i, second.0, second.1, second.2))
                     .is_err()
             );
-            assert!(
-                union
-                    .insert(&fs, second.0, path(second.1), second.2)
-                    .is_err()
-            );
-            let unchanged = union.finish(digest, &i).unwrap();
-            assert!(unchanged.overlaps_path(path(second.1)));
-            assert!(!unchanged.overlaps_path(path("inputs/directory")));
+            assert_unchanged(merged);
+
+            let mut inserted = MappedInputTreeBuilder::new();
+            inserted.merge(&first_tree).unwrap();
+            assert!(inserted.insert(second.0, path(second.1), second.2).is_err());
+            assert_unchanged(inserted);
         }
     }
 
@@ -650,8 +649,8 @@ mod tests {
         let a = source("files");
         let b = source("files/=");
         let file = ArtifactValue::file(digest.empty_file());
-        let left = fragment(&fs, &i, &a, "alias/z", &file);
-        let right = fragment(&fs, &i, &b, "alias-a", &file);
+        let left = fragment(&i, &a, "alias/z", &file);
+        let right = fragment(&i, &b, "alias-a", &file);
         let mut union = MappedInputTreeBuilder::new();
         union.merge(&left).unwrap();
         union.merge(&right).unwrap();
@@ -661,8 +660,8 @@ mod tests {
             left.forward.children.get("alias").unwrap(),
         ));
         assert!(std::ptr::eq(
-            tree.binding(&a, &fs).unwrap().unwrap(),
-            left.binding(&a, &fs).unwrap().unwrap(),
+            tree.binding(&a).unwrap().unwrap(),
+            left.binding(&a).unwrap().unwrap(),
         ));
 
         let mut grows_to_superset = MappedInputTreeBuilder::new();
@@ -676,7 +675,7 @@ mod tests {
         unchanged.merge(&tree).unwrap();
         unchanged.merge(&left).unwrap();
         unchanged.merge(&right).unwrap();
-        unchanged.insert(&fs, &a, path("alias/z"), &file).unwrap();
+        unchanged.insert(&a, path("alias/z"), &file).unwrap();
         let unchanged = unchanged.finish(digest, &i).unwrap();
         assert!(Arc::ptr_eq(&tree.forward, &unchanged.forward));
         assert!(Arc::ptr_eq(&tree.reverse, &unchanged.reverse));
@@ -715,8 +714,6 @@ mod tests {
 
     #[test]
     fn rejects_conflicting_values_for_the_same_binding() {
-        let root = ProjectRootTemp::new().unwrap();
-        let fs = fs_at(&root);
         let i = MappedDirectoryInterner::new();
         let digest = DigestConfig::testing_default();
         let a = source("tool");
@@ -725,15 +722,11 @@ mod tests {
         mode.is_executable = true;
         let executable = ArtifactValue::file(mode);
         let mut union = MappedInputTreeBuilder::new();
-        union.merge(&fragment(&fs, &i, &a, "tool", &plain)).unwrap();
-        assert!(union.insert(&fs, &a, path("tool"), &executable).is_err());
-        assert!(
-            union
-                .merge(&fragment(&fs, &i, &a, "tool", &executable))
-                .is_err()
-        );
+        union.merge(&fragment(&i, &a, "tool", &plain)).unwrap();
+        assert!(union.insert(&a, path("tool"), &executable).is_err());
+        assert!(union.merge(&fragment(&i, &a, "tool", &executable)).is_err());
         let unchanged = union.finish(digest, &i).unwrap();
-        assert_eq!(unchanged.binding(&a, &fs).unwrap().unwrap().value(), &plain);
+        assert_eq!(unchanged.binding(&a).unwrap().unwrap().value(), &plain);
     }
 
     #[test]
@@ -761,11 +754,13 @@ mod tests {
                 .shared(&i),
         );
         let a = source("original");
-        // The source cell does not exist during preparation; only the missing
-        // descendant lookup needs the filesystem that can resolve it.
+        let tree = fragment(&i, &a, "mapped/tree", &value);
+        assert!(tree.binding(&a).unwrap().is_some());
         let unrelated_fs = fs_for_cell(&root, "other");
-        let tree = fragment(&unrelated_fs, &i, &a, "mapped/tree", &value);
-        assert!(tree.binding(&a, &unrelated_fs).unwrap().is_some());
+        assert!(
+            tree.find_source(&unrelated_fs, path("mapped/tree/sub/module"))
+                .is_err()
+        );
         assert_eq!(
             tree.find_source(&fs, path("mapped/tree/sub/module"))
                 .unwrap()
@@ -782,8 +777,6 @@ mod tests {
 
     #[test]
     fn rejects_escaping_relative_symlinks_before_publication() {
-        let root = ProjectRootTemp::new().unwrap();
-        let fs = fs_at(&root);
         let i = MappedDirectoryInterner::new();
         let digest = DigestConfig::testing_default();
         let mut directory = ActionDirectoryBuilder::empty_non_exhaustive();
@@ -800,13 +793,9 @@ mod tests {
         );
         let a = source("original");
         let mut builder = MappedInputTreeBuilder::new();
-        assert!(
-            builder
-                .insert(&fs, &a, path("mapped/tree"), &value)
-                .is_err()
-        );
+        assert!(builder.insert(&a, path("mapped/tree"), &value).is_err());
         let tree = builder.finish(digest, &i).unwrap();
-        assert!(tree.binding(&a, &fs).unwrap().is_none());
+        assert!(tree.binding(&a).unwrap().is_none());
         assert!(!tree.overlaps_path(path("mapped/tree")));
     }
 }

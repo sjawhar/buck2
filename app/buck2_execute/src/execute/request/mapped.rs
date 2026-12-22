@@ -10,6 +10,8 @@
 
 use std::sync::Arc;
 
+use buck2_artifact::artifact::artifact_dyn::ArtifactDyn;
+use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
@@ -46,6 +48,17 @@ pub struct MappedCommandInput {
     pub source: ProjectRelativePathBuf,
     pub value: ArtifactValue,
     pub requires_materialization: bool,
+}
+
+pub fn resolve_mapped_input_source(
+    fs: &ArtifactFs,
+    artifact: &Artifact,
+    value: &ArtifactValue,
+) -> buck2_error::Result<ProjectRelativePathBuf> {
+    let hash = artifact
+        .path_resolution_requires_artifact_value()
+        .then(|| value.content_based_path_hash());
+    artifact.resolve_path(fs, hash.as_ref())
 }
 
 pub(super) struct MappedCommandLayout {
@@ -273,6 +286,18 @@ impl CommandExecutionPaths {
     }
 }
 
+pub(super) fn has_forbidden_mapped_path_chars(path: &str) -> bool {
+    // Drive prefixes and alternate data streams must not become filesystem paths on Windows.
+    path.contains([':', '\0'])
+}
+
+pub fn parse_mapped_path(path: &str) -> Option<&ProjectRelativePath> {
+    if has_forbidden_mapped_path_chars(path) {
+        return None;
+    }
+    ProjectRelativePath::new(path).ok()
+}
+
 /// Reject empty, duplicate, and overlapping mapped paths without inspecting artifacts.
 pub fn validate_mapped_paths<'a>(
     paths: impl Iterator<Item = &'a ProjectRelativePath>,
@@ -361,7 +386,6 @@ pub fn validate_mapped_entry(
 mod tests {
     use std::sync::Arc;
 
-    use buck2_artifact::artifact::artifact_type::Artifact;
     use buck2_artifact::artifact::output_type::OutputType;
     use buck2_artifact::artifact::source_artifact::SourceArtifact;
     use buck2_common::external_symlink::ExternalSymlink;
@@ -630,7 +654,7 @@ mod tests {
         let fs = test_artifact_fs(&temp);
         let digest = DigestConfig::testing_default();
         let input = directory_input("layout/input", "cell_path/pkg/tree", digest)?;
-        let tree = shared_directory_input(&fs, &input, digest)?;
+        let tree = shared_directory_input(&input, digest)?;
         let outputs = || {
             vec![
                 (
@@ -682,7 +706,7 @@ mod tests {
         let fs = test_artifact_fs(&temp);
         let digest = DigestConfig::testing_default();
         let input = directory_input("layout/input", "cell_path/pkg/tree", digest)?;
-        let tree = shared_directory_input(&fs, &input, digest)?;
+        let tree = shared_directory_input(&input, digest)?;
         for conflicts in [
             &[""][..],
             &["layout"],
@@ -721,7 +745,7 @@ mod tests {
         let temp = ProjectRootTemp::new()?;
         let digest = DigestConfig::testing_default();
         let input = directory_input("mapped", "cell_path/pkg/tree", digest)?;
-        let tree = shared_directory_input(&test_artifact_fs(&temp), &input, digest)?;
+        let tree = shared_directory_input(&input, digest)?;
         let fs = ArtifactFs::new(
             CellResolver::testing_with_name_and_path(
                 CellName::testing_new("unrelated"),
@@ -756,7 +780,6 @@ mod tests {
     }
 
     fn shared_directory_input(
-        fs: &ArtifactFs,
         input: &MappedCommandInput,
         digest: DigestConfig,
     ) -> buck2_error::Result<Arc<MappedInputTree>> {
@@ -765,7 +788,7 @@ mod tests {
             "tree",
         )));
         let mut builder = MappedInputTreeBuilder::new();
-        builder.insert(fs, &artifact, &input.path, &input.value)?;
+        builder.insert(&artifact, &input.path, &input.value)?;
         Ok(Arc::new(builder.finish(digest, &INTERNER)?))
     }
 

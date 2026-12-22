@@ -256,8 +256,9 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
     ///   default) means that root.
     /// * `scratch`: whether Buck2 creates a scratch directory and sets `BUCK_SCRATCH_PATH`.
     ///   Defaults to `False` for mapped actions and `True` otherwise. With scratch enabled,
-    ///   `BUCK_SCRATCH_PATH` is relative to the working directory, and local execution also
-    ///   uses the directory as `TMPDIR`. Mapped actions cannot enable scratch.
+    ///   `BUCK_SCRATCH_PATH` is relative to the working directory. Local execution uses the
+    ///   scratch directory as `TEMP` and `TMP` on Windows and as `TMPDIR` elsewhere.
+    ///   Mapped actions cannot enable scratch.
     ///
     /// Without a path mapping, commands run from the project root. In a mapped action, artifact
     /// references in arguments, `exe`, and `env` render using the mapped paths; literal strings
@@ -369,8 +370,23 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         let exec_group = action_execution_group(exec_group)?;
         let artifact_paths = artifact_paths.into_option();
         let artifact_path_projections = artifact_path_projections.into_option();
-        let projected = artifact_path_projections.is_some();
-        let mapped = artifact_paths.is_some() || projected;
+        #[derive(Clone, Copy)]
+        enum Layout {
+            Unmapped,
+            Explicit,
+            Projected,
+        }
+
+        let layout = match (
+            artifact_paths.is_some(),
+            artifact_path_projections.is_some(),
+        ) {
+            (_, true) => Layout::Projected,
+            (true, false) => Layout::Explicit,
+            (false, false) => Layout::Unmapped,
+        };
+        let projected = matches!(layout, Layout::Projected);
+        let mapped = !matches!(layout, Layout::Unmapped);
         let working_directory = working_directory.into_option();
         let scratch = scratch.into_option().unwrap_or(!mapped);
         if !mapped && working_directory.is_some() {
@@ -414,8 +430,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
 
         struct RunCommandArtifactVisitor<'v> {
             inner: SimpleCommandLineArtifactVisitor<'v>,
-            mapped: bool,
-            projected: bool,
+            layout: Layout,
             tagged_outputs: BuckMutMap<ArtifactTag, Vec<OutputArtifact<'v>>>,
             depth: u64,
             dep_file_artifact_tags: Option<BuckMutInsertionSet<&'v ArtifactTag>>,
@@ -427,8 +442,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         impl<'v> RunCommandArtifactVisitor<'v> {
             fn new(
                 dep_files: ValueOf<'v, StarlarkDict<'v, StarlarkStr, ArtifactTag>>,
-                mapped: bool,
-                projected: bool,
+                layout: Layout,
             ) -> buck2_error::Result<Self> {
                 // Without dep files no input is looked up in the set, which is most actions.
                 let dep_file_artifact_tags = if dep_files.dict().is_empty() {
@@ -443,8 +457,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
                 };
                 Ok(Self {
                     inner: SimpleCommandLineArtifactVisitor::new(),
-                    mapped,
-                    projected,
+                    layout,
                     tagged_outputs: BuckMutMap::default(),
                     depth: 0,
                     dep_file_artifact_tags,
@@ -466,13 +479,14 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
                 match requires {
                     Requires::Contents => {}
                     Requires::Path if hidden => return,
-                    Requires::Path if self.mapped => {
-                        if !self.projected {
+                    Requires::Path => match self.layout {
+                        Layout::Unmapped => {}
+                        Layout::Explicit => {
                             self.mapped_path_only_inputs.insert(input);
+                            return;
                         }
-                        return;
-                    }
-                    Requires::Path => {}
+                        Layout::Projected => return,
+                    },
                     Requires::Digest => self.has_digest_inputs = true,
                 }
                 if let Some(ref dep_file_artifact_tags) = self.dep_file_artifact_tags {
@@ -528,13 +542,13 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             }
 
             fn expand_transitive_set_projections(&self) -> bool {
-                self.mapped
+                !matches!(self.layout, Layout::Unmapped)
             }
         }
 
         let executor_preference = new_executor_preference(local_only, prefer_local, prefer_remote)?;
 
-        let mut artifact_visitor = RunCommandArtifactVisitor::new(dep_files, mapped, projected)?;
+        let mut artifact_visitor = RunCommandArtifactVisitor::new(dep_files, layout)?;
 
         let starlark_args = StarlarkCmdArgs::try_from_value_typed(arguments)?;
         starlark_args.visit_artifacts(&mut artifact_visitor)?;
@@ -629,7 +643,6 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         } else {
             None
         };
-        // Snapshot the caller's sequence, retaining only its roots, not their mapped rows.
         let expected_eligible_for_dedupe = expect_eligible_for_dedupe.into_option();
         let artifact_path_projections = artifact_path_projections
             .map(|roots| {

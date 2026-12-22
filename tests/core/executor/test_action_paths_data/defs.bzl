@@ -15,6 +15,27 @@ _COPY = """
         cat "$1" "$SECOND" > "$2"
     """
 
+_PARALLEL_COPY = (
+    """
+        set -C
+        case "$3" in
+            /*) ;;
+            *) echo "Parallel copy requires an absolute rendezvous directory" >&2; exit 1 ;;
+        esac
+        : > "$3/$4.ready"
+        remaining=100
+        while [ ! -f "$3/$5.ready" ]; do
+            if [ "$remaining" -eq 0 ]; then
+                echo "Parallel copy $4 timed out waiting for $5" >&2
+                exit 1
+            fi
+            remaining=$((remaining - 1))
+            sleep 0.1
+        done
+    """
+    + _COPY
+)
+
 def _copy(ctx):
     out = ctx.actions.declare_output("result.txt", has_content_based_path = False)
     output = out.as_output()
@@ -36,7 +57,7 @@ def _copy(ctx):
     elif case == "missing_output":
         script = 'cat "$1" "$SECOND" > "$2.not-declared"'
     elif case == "parallel":
-        script = 'set -C; sleep 1; cat "$1" "$SECOND" > "$2"'
+        script = _PARALLEL_COPY
 
     second = ctx.attrs.second
     if case in ("path_only", "path_and_contents"):
@@ -52,6 +73,10 @@ def _copy(ctx):
     if case == "injected_scratch":
         env["BUCK_SCRATCH_PATH"] = "scratch"
     args = ["/bin/sh", "-ec", script, "copy", ctx.attrs.first, output]
+    if case == "parallel":
+        role = ctx.attrs.parallel_role
+        peer = {"a": "b", "b": "a"}[role]
+        args += [ctx.attrs.parallel_rendezvous, role, peer]
     if case in ("path_only", "path_and_contents"):
         env["SECOND"] = cmd_args(second, ignore_artifacts = True)
         if case == "path_and_contents":
@@ -63,6 +88,7 @@ def _copy(ctx):
         env = env,
         artifact_paths = paths,
         working_directory = "work",
+        local_only = case == "parallel",
         scratch = False,
     )
     return [DefaultInfo(default_output = out)]
@@ -81,6 +107,8 @@ copy = rule(
     attrs = {
         "case": attrs.string(default = ""),
         "first": attrs.source(),
+        "parallel_rendezvous": attrs.string(default = ""),
+        "parallel_role": attrs.string(default = ""),
         "second": attrs.source(),
     },
 )
