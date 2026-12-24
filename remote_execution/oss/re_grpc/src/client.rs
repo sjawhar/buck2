@@ -4528,3 +4528,71 @@ async fn test_download_compressed_resumes_at_uncompressed_offset() -> anyhow::Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_download_compressed_file_rejects_corrupt_resumed_suffix() -> anyhow::Result<()> {
+    async fn compress(data: &[u8]) -> io::Result<Vec<u8>> {
+        let mut frame = Vec::new();
+        ZstdEncoder::new(Cursor::new(data))
+            .read_to_end(&mut frame)
+            .await?;
+        Ok(frame)
+    }
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("output");
+    let data = [[1; 512], [2; 512]].concat();
+    let prefix = compress(&data[..512]).await?;
+    let wrong_suffix = compress(&[3; 512]).await?;
+    let complete = compress(&data).await?;
+    let offsets = Mutex::new(Vec::new());
+    let (prefix, wrong_suffix, complete, offsets) = (&prefix, &wrong_suffix, &complete, &offsets);
+
+    download_impl(
+        &tests::test_re_runtime_opts(),
+        &BlobNames::sha256(None),
+        DownloadRequest {
+            file_digests: Some(vec![NamedDigestWithPermissions {
+                named_digest: NamedDigest {
+                    name: path.to_str().unwrap().to_owned(),
+                    digest: crate::testing::digest_of(DigestFunction::Sha256, &data),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+        Some(Compressor::Zstd),
+        10,
+        |_req| async { panic!("not called") },
+        |req| async move {
+            let attempt = {
+                let mut offsets = offsets.lock().unwrap();
+                offsets.push(req.read_offset);
+                offsets.len()
+            };
+            let (frame, error) = match (attempt, req.read_offset) {
+                (1, 0) => (prefix, Some(tonic::Status::unavailable("interrupted"))),
+                (2, 512) => (wrong_suffix, None),
+                (3, 0) => (complete, None),
+                other => panic!("unexpected attempt and offset: {other:?}"),
+            };
+            let chunks = futures::stream::iter([Ok(ReadResponse {
+                data: frame.to_vec(),
+            })]);
+            let trailers = futures::stream::iter(error).then(|error| async {
+                tokio::task::yield_now().await;
+                Err(error)
+            });
+            Ok(Box::pin(chunks.chain(trailers)))
+        },
+    )
+    .await?;
+
+    assert!(
+        std::fs::read(path)? == data,
+        "published an unverified compressed suffix"
+    );
+    assert_eq!(*offsets.lock().unwrap(), [0, 512, 0]);
+    Ok(())
+}
