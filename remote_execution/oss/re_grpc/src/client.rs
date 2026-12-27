@@ -421,7 +421,14 @@ impl ServerOfCapabilities<'_> {
         }
 
         let response = client
-            .get_capabilities(self.names.get_capabilities())
+            .get_capabilities(with_re_metadata(
+                self.names.get_capabilities(),
+                &RemoteExecutionMetadata::default(),
+                // The metadata of the internal API carries the use case, and a client asks a
+                // server what it can do before it has one. The metadata of the OSS API
+                // carries the tool, which this call says as every other call does.
+                false,
+            ))
             .await
             .context("Failed to query capabilities of remote")
             .map_err(normalize_re_error)?;
@@ -2326,6 +2333,23 @@ where
     Ok(UploadResponse {})
 }
 
+/// The version this binary reports in the `tool_details` of every request it makes.
+///
+/// A release build stamps the revision it was built from into the binary, and
+/// `buck2_build_info::revision()` reads it back: the release workflow passes the release and
+/// its commit as `BUCK2_SET_EXPLICIT_VERSION`, so a `theorem-labs/buck2` release reports
+/// `release/2026-12-24.1-58bad19b5aed673152936d3837e704868a02a6f3` and an upstream release
+/// `2026-12-14-5dfdf1e344924cf034eeb3ef0352ad3ae6659022`. The service's record of a call
+/// then names the release of the client that made it.
+///
+/// A build that stamped no revision is the build of no release — a developer's tree, or a
+/// branch — and says so, rather than a version that every build of every release shares.
+/// Neither this nor the `0.1.0` of an older binary says that a build lacks a fix: it says
+/// that the record does not name the build.
+fn tool_version() -> &'static str {
+    buck2_build_info::revision().unwrap_or("unstamped")
+}
+
 fn with_re_metadata<T>(
     t: T,
     metadata: &RemoteExecutionMetadata,
@@ -2383,8 +2407,7 @@ fn with_re_metadata<T>(
         RequestMetadata {
             tool_details: Some(ToolDetails {
                 tool_name: "buck2".to_owned(),
-                // TODO(#503): Pull the BuckVersion::get_unique_id() from BuckDaemon
-                tool_version: "0.1.0".to_owned(),
+                tool_version: tool_version().to_owned(),
             }),
             action_id: "".to_owned(),
             tool_invocation_id: metadata
