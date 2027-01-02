@@ -457,11 +457,11 @@ mod not_fbcode {
         }
 
         fn presence_check_concurrency(&self) -> usize {
-            100
+            self.0.presence_check_concurrency.unwrap_or(100)
         }
 
         fn presence_check_max_batch(&self) -> usize {
-            50
+            self.0.presence_check_max_batch.unwrap_or(50)
         }
     }
 }
@@ -514,6 +514,13 @@ pub struct Buck2OssReConfiguration {
     /// at the cost of bigger requests and more concurrent server load
     /// when many actions issue independent calls.
     pub find_missing_blobs_batch_size: Option<usize>,
+    /// How many CAS presence-check RPCs may be in flight at once. The daemon reads it once, when
+    /// its first presence check starts.
+    pub presence_check_concurrency: Option<usize>,
+    /// How many digests one CAS presence-check RPC carries at most. The daemon reads it once,
+    /// when its first presence check starts. `find_missing_blobs_batch_size` still splits each
+    /// RPC into calls of at most that many digests.
+    pub presence_check_max_batch: Option<usize>,
     /// Time that digests are assumed to live in CAS after being touched.
     pub cas_ttl_secs: Option<i64>,
     /// Interval in seconds for HTTP/2 ping frames to detect stale connections.
@@ -635,6 +642,14 @@ impl Buck2OssReConfiguration {
                 section: BUCK2_RE_CLIENT_CFG_SECTION,
                 property: "find_missing_blobs_batch_size",
             })?,
+            presence_check_concurrency: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "presence_check_concurrency",
+            })?,
+            presence_check_max_batch: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "presence_check_max_batch",
+            })?,
             cas_ttl_secs: legacy_config.parse(BuckconfigKeyRef {
                 section: BUCK2_RE_CLIENT_CFG_SECTION,
                 property: "cas_ttl_secs",
@@ -718,6 +733,32 @@ mod tests {
             open_source("[buck2_re_client]\ntls = true")?.len(),
             3,
             "other keys are not addresses"
+        );
+        Ok(())
+    }
+
+    fn open_source_presence_limits(config: &str) -> buck2_error::Result<(usize, usize)> {
+        let config = parse(&[("config", config)], "config")?;
+        let metadata = not_fbcode::RemoteExecutionStaticMetadata::from_legacy_config(&config)?;
+        Ok((
+            metadata.presence_check_concurrency(),
+            metadata.presence_check_max_batch(),
+        ))
+    }
+
+    #[test]
+    fn test_the_open_source_client_reads_its_presence_check_limits() -> buck2_error::Result<()> {
+        assert_eq!(open_source_presence_limits("")?, (100, 50));
+        assert_eq!(
+            open_source_presence_limits(
+                "[buck2_re_client]\npresence_check_concurrency = 20\npresence_check_max_batch = 500"
+            )?,
+            (20, 500)
+        );
+        assert_eq!(
+            open_source_presence_limits("[buck2_re_client]\npresence_check_max_batch = 500")?,
+            (100, 500),
+            "each key falls back alone"
         );
         Ok(())
     }

@@ -38,6 +38,13 @@ Keys supported include:
   interpolation syntax ($VAR). They will be substituted before reading the file.
 - `instance_name` - an instance name to pass on execution, action cache, and CAS
   requests.
+- `presence_check_concurrency` - how many requests that ask the CAS which blobs
+  it holds (`FindMissingBlobs`) may be in flight at once. 100 by default.
+- `presence_check_max_batch` - how many digests one such request carries at
+  most. 50 by default. `find_missing_blobs_batch_size` (100 by default) still
+  splits a request into calls of at most that many digests, so a batch larger
+  than that needs both keys. The daemon reads these two keys once, when it
+  first asks.
 
 Buck2 uses `SHA256` for all its hashing by default. If your RE engine requires
 something else, this can be configured in `.buckconfig` as follows:
