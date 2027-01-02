@@ -502,6 +502,12 @@ pub struct Buck2OssReConfiguration {
     pub instance_name: Option<String>,
     /// Use the Meta version of the request metadata
     pub use_fbcode_metadata: bool,
+    /// What the caller calls this client, sent as `correlated_invocations_id` of the
+    /// `RequestMetadata` of each request after `GetCapabilities`.
+    ///
+    /// This can contain environment variables using shell interpolation syntax (i.e. $VAR). They
+    /// will be substituted before using the value.
+    pub client_label: Option<String>,
     /// The max size for a GRPC message to be decoded.
     pub max_decoding_message_size: Option<usize>,
     /// The max cumulative blob size for `Read` and `BatchReadBlobs` methods.
@@ -612,6 +618,10 @@ impl Buck2OssReConfiguration {
             instance_name: legacy_config.parse(BuckconfigKeyRef {
                 section: BUCK2_RE_CLIENT_CFG_SECTION,
                 property: "instance_name",
+            })?,
+            client_label: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "client_label",
             })?,
             use_fbcode_metadata: legacy_config
                 .parse(BuckconfigKeyRef {

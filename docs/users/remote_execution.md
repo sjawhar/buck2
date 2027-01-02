@@ -36,6 +36,11 @@ Keys supported include:
   comma-separated list of `Header: Value` pairs. Minimal validation of those
   headers is done here. This can contain environment variables using shell
   interpolation syntax ($VAR). They will be substituted before reading the file.
+- `client_label` - what the caller calls this client, such as the name of a job.
+  It is the `correlated_invocations_id` of the `RequestMetadata` of each request
+  after `GetCapabilities`, which a service can record and schedule by. This can
+  contain environment variables using shell interpolation syntax ($VAR). Empty
+  by default.
 - `instance_name` - an instance name to pass on execution, action cache, and CAS
   requests.
 

@@ -720,6 +720,32 @@ async fn test_every_call_names_the_release_this_binary_was_built_from() -> anyho
     Ok(())
 }
 
+/// A service records who made a call, and can share its workers by it, from the label. So a
+/// client sends the label of its configuration, and nothing where its configuration has none.
+#[tokio::test]
+async fn test_a_call_carries_the_label_of_its_client() -> anyhow::Result<()> {
+    let function = DigestFunction::Sha256;
+    let action = digest_of(function, b"action");
+    for (label, sent) in [(None, ""), (Some("run-7"), "run-7")] {
+        let server = FakeServer::new(&[function]);
+        let address = server.serve().await;
+        let opts = Buck2OssReConfiguration {
+            client_label: label.map(str::to_owned),
+            ..options(&address, &address, &address)
+        };
+        let functions = DigestFunctions::new([function]);
+        let client = REClientBuilder::build_and_connect(&opts, functions).await?;
+        upload(&client, &[(b"action", &action)]).await?;
+        let labels: Vec<String> = server
+            .request_metadata("BatchUpdateBlobs")
+            .into_iter()
+            .map(|metadata| metadata.expect("no metadata").correlated_invocations_id)
+            .collect();
+        assert_eq!(labels, [sent]);
+    }
+    Ok(())
+}
+
 /// Tells the child process of the test below to run the test itself. A process is stamped
 /// once, and the test above stamps it, so the build that stamped nothing is tried in a
 /// process of its own.

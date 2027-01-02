@@ -184,6 +184,8 @@ pub struct RECapabilities {
 pub struct RERuntimeOpts {
     /// Use the Meta version of the request metadata
     use_fbcode_metadata: bool,
+    /// The `correlated_invocations_id` of each request, empty where the caller gives no label
+    client_label: Arc<str>,
     /// Maximum number of concurrent upload requests.
     max_concurrent_uploads_per_action: Option<usize>,
     /// Time that digests are assumed to live in CAS after being touched.
@@ -340,6 +342,9 @@ impl REClientBuilder {
         Ok(REClient::new(
             RERuntimeOpts {
                 use_fbcode_metadata: opts.use_fbcode_metadata,
+                client_label: substitute_env_vars(opts.client_label.as_deref().unwrap_or_default())
+                    .context("Invalid client_label")?
+                    .into(),
                 max_concurrent_uploads_per_action: opts.max_concurrent_uploads_per_action,
                 // NOTE: This is an arbitrary number because RBE does not return information
                 // on the TTL of the remote blob.
@@ -428,6 +433,7 @@ impl ServerOfCapabilities<'_> {
                 // server what it can do before it has one. The metadata of the OSS API
                 // carries the tool, which this call says as every other call does.
                 false,
+                "",
             ))
             .await
             .context("Failed to query capabilities of remote")
@@ -1205,9 +1211,14 @@ impl REClient {
         request: ActionResultRequest,
     ) -> impl Future<Output = anyhow::Result<ActionResultResponse>> + Send + use<'a> {
         let re_request = self.names.get_action_result(&request.digest);
-        let headers = with_re_metadata((), metadata, self.runtime_opts.use_fbcode_metadata)
-            .into_parts()
-            .0;
+        let headers = with_re_metadata(
+            (),
+            metadata,
+            self.runtime_opts.use_fbcode_metadata,
+            &self.runtime_opts.client_label,
+        )
+        .into_parts()
+        .0;
         async move {
             let re_request = re_request?;
             retry(|| async {
@@ -1240,9 +1251,14 @@ impl REClient {
     ) -> impl Future<Output = anyhow::Result<WriteActionResultResponse>> + Send + use<'a> {
         let action_result = convert_t_action_result2(&request.action_result);
         let action_digest = request.action_digest.clone();
-        let headers = with_re_metadata((), metadata, self.runtime_opts.use_fbcode_metadata)
-            .into_parts()
-            .0;
+        let headers = with_re_metadata(
+            (),
+            metadata,
+            self.runtime_opts.use_fbcode_metadata,
+            &self.runtime_opts.client_label,
+        )
+        .into_parts()
+        .0;
         async move {
             let re_request = self
                 .names
@@ -1287,6 +1303,7 @@ impl REClient {
         let interceptor = self.interceptor.dupe();
         let engine_address = self.engine_address.clone();
         let use_fbcode_metadata = self.runtime_opts.use_fbcode_metadata;
+        let client_label = self.runtime_opts.client_label.dupe();
         let request = GExecuteRequest {
             skip_cache_lookup: execute_request.skip_cache_lookup,
             execution_policy: Some(ExecutionPolicy { priority }),
@@ -1300,6 +1317,7 @@ impl REClient {
             let interceptor = interceptor.dupe();
             let engine_address = engine_address.clone();
             let metadata = owned_metadata.clone();
+            let client_label = client_label.dupe();
             let request = request.clone();
 
             async move {
@@ -1311,11 +1329,17 @@ impl REClient {
                             WaitExecutionRequest { name },
                             &metadata,
                             use_fbcode_metadata,
+                            &client_label,
                         ))
                         .await?
                         .into_inner(),
                     None => client
-                        .execute(with_re_metadata(request, &metadata, use_fbcode_metadata))
+                        .execute(with_re_metadata(
+                            request,
+                            &metadata,
+                            use_fbcode_metadata,
+                            &client_label,
+                        ))
                         .await?
                         .into_inner(),
                 };
@@ -1352,9 +1376,14 @@ impl REClient {
         metadata: &RemoteExecutionMetadata,
         request: UploadRequest,
     ) -> impl Future<Output = anyhow::Result<UploadResponse>> + Send + use<'a> {
-        let headers = with_re_metadata((), metadata, self.runtime_opts.use_fbcode_metadata)
-            .into_parts()
-            .0;
+        let headers = with_re_metadata(
+            (),
+            metadata,
+            self.runtime_opts.use_fbcode_metadata,
+            &self.runtime_opts.client_label,
+        )
+        .into_parts()
+        .0;
         async move {
             upload_impl(
                 &self.names,
@@ -1429,9 +1458,14 @@ impl REClient {
         metadata: &RemoteExecutionMetadata,
         request: DownloadRequest,
     ) -> impl Future<Output = anyhow::Result<DownloadResponse>> + Send + use<'a> {
-        let headers = with_re_metadata((), metadata, self.runtime_opts.use_fbcode_metadata)
-            .into_parts()
-            .0;
+        let headers = with_re_metadata(
+            (),
+            metadata,
+            self.runtime_opts.use_fbcode_metadata,
+            &self.runtime_opts.client_label,
+        )
+        .into_parts()
+        .0;
         async move {
             download_impl(
                 &self.runtime_opts,
@@ -1539,6 +1573,7 @@ impl REClient {
                                     .find_missing_blobs(digest_function, blob_digests.clone()),
                                 metadata,
                                 self.runtime_opts.use_fbcode_metadata,
+                                &self.runtime_opts.client_label,
                             ))
                             .await
                             .context("Failed to request what blobs are not present on remote")?;
@@ -2354,6 +2389,7 @@ fn with_re_metadata<T>(
     t: T,
     metadata: &RemoteExecutionMetadata,
     use_fbcode_metadata: bool,
+    client_label: &str,
 ) -> tonic::Request<T> {
     // This creates a new Tonic request with attached metadata for the RE
     // backend. There are two cases here we need to support:
@@ -2414,7 +2450,7 @@ fn with_re_metadata<T>(
                 .buck_info
                 .as_ref()
                 .map_or(String::new(), |buck_info| buck_info.build_id.clone()),
-            correlated_invocations_id: "".to_owned(),
+            correlated_invocations_id: client_label.to_owned(),
             action_mnemonic: "".to_owned(),
             target_id: "".to_owned(),
             configuration_id: "".to_owned(),
@@ -3086,6 +3122,7 @@ mod tests {
     pub(super) fn test_re_runtime_opts() -> RERuntimeOpts {
         RERuntimeOpts {
             use_fbcode_metadata: false,
+            client_label: "".into(),
             max_concurrent_uploads_per_action: None,
             cas_ttl_secs: 0,
             find_missing_blobs_batch_size: 100,
